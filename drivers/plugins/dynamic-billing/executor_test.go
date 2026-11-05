@@ -979,14 +979,10 @@ func (c *luaCache) Run(ctx context.Context, script interface{}, keys []string, a
 			cid = c.kv[preKey+":cid"]
 			delete(c.hash, preKey)
 			delete(c.kv, preKey+":cid")
-		} else if len(args) >= 1 {
-			preAmt = args[0].(int64)
-			if len(args) >= 2 {
-				dType = int64(args[1].(int))
-			}
-			if len(args) >= 3 {
-				cid = args[2].(string)
-			}
+		} else {
+			// 幂等保护：若快照已被结算或已冲正删除，直接返回不重复退费
+			ret = []interface{}{int64(0), int64(0), "", int64(0), int64(0), int64(0), int64(0)}
+			break
 		}
 
 		if dType == 3 {
@@ -2035,5 +2031,346 @@ func TestEndToEnd_Credit_PartialPreDeduct_DownstreamError_Recovery(t *testing.T)
 	}
 	if gotCash := cache.balanceInt("balance:app_billing"); gotCash != 100*1000000 {
 		t.Errorf("cash balance after recovery = %d, want 100000000", gotCash)
+	}
+}
+
+// TestEndToEnd_AsyncTask_CreateRunningSuccess_NoDoubleDeduct
+// 回归测试：异步任务 TaskCreate 预扣 20 元 -> TaskQuery(Running) 多次轮询不覆盖 PreDeductKey -> TaskQuery(Success) 多退少补结算 22 元（仅补扣 2 元，不重复全额扣款）。
+func TestEndToEnd_AsyncTask_CreateRunningSuccess_NoDoubleDeduct(t *testing.T) {
+	plugin, cache, ctxCreate := newBillingTestEnv(t, 100.0)
+	balanceKey := "balance:app_billing"
+
+	// 1. TaskCreate 阶段：预扣底价 20 元，余额应变为 80 元，且落盘 TaskInfo（含 PreDeductKey）
+	ctxCreate.SetLabel("billing_mode", string(context_label.BillingModeTaskCreate))
+	if err := plugin.DoHttpFilter(ctxCreate, &mockChain{}); err != nil {
+		t.Fatalf("TaskCreate DoHttpFilter failed: %v", err)
+	}
+	if got := cache.balanceInt(balanceKey); got != 80*1000000 {
+		t.Fatalf("balance after TaskCreate pre-deduct = %d, want 80000000 (80元)", got)
+	}
+
+	// 2. TaskQuery 阶段（Running 轮询 2 次）：不应扣款，且严禁覆盖丢失 TaskInfo 中的 PreDeductKey
+	for i := 0; i < 2; i++ {
+		ctxRunning := newMockHttpContext(map[string]string{
+			"application":   "app_billing",
+			"api":           "api_billing",
+			"resource":      "res_billing",
+			"resource_type": "api",
+			"billing_mode":  string(context_label.BillingModeTaskQuery),
+		}, &mockResponse{statusCode: 200, body: []byte(`{"status":"running"}`)})
+		context_label.SetTaskStatusParseFunc(ctxRunning, func(ctx eocontext.EoContext) (string, error) {
+			return context_label.TaskStatusRunning, nil
+		})
+		if err := plugin.DoHttpFilter(ctxRunning, &mockChain{}); err != nil {
+			t.Fatalf("TaskQuery(Running #%d) DoHttpFilter failed: %v", i+1, err)
+		}
+		if got := cache.balanceInt(balanceKey); got != 80*1000000 {
+			t.Fatalf("balance after TaskQuery(Running #%d) = %d, want 80000000", i+1, got)
+		}
+	}
+
+	// 3. TaskQuery 阶段（Success）：基于保留的 PreDeductKey 多退少补结算 22 元（仅补扣差额 2 元），最终余额应为 78 元（绝不能变成 80 - 22 = 58 元！）
+	ctxSuccess := newMockHttpContext(map[string]string{
+		"application":   "app_billing",
+		"api":           "api_billing",
+		"resource":      "res_billing",
+		"resource_type": "api",
+		"billing_mode":  string(context_label.BillingModeTaskQuery),
+	}, &mockResponse{statusCode: 200, body: []byte(`{"status":"succeeded","output":"ok"}`)})
+	context_label.SetTaskStatusParseFunc(ctxSuccess, func(ctx eocontext.EoContext) (string, error) {
+		return context_label.TaskStatusSuccess, nil
+	})
+	if err := plugin.DoHttpFilter(ctxSuccess, &mockChain{}); err != nil {
+		t.Fatalf("TaskQuery(Success) DoHttpFilter failed: %v", err)
+	}
+	if got := cache.balanceInt(balanceKey); got != 78*1000000 {
+		t.Fatalf("balance after TaskQuery(Success) = %d (=%.6f元), want 78000000 (78元，不应二次扣款变为58元)", got, float64(got)/1e6)
+	}
+
+	// 4. 再次轮询已完成的任务：命中缓存拦截，不再重复扣款
+	ctxRepeat := newMockHttpContext(map[string]string{
+		"application":   "app_billing",
+		"api":           "api_billing",
+		"resource":      "res_billing",
+		"resource_type": "api",
+		"billing_mode":  string(context_label.BillingModeTaskQuery),
+	}, &mockResponse{statusCode: 200})
+	if err := plugin.DoHttpFilter(ctxRepeat, &mockChain{}); err != nil {
+		t.Fatalf("TaskQuery(Repeat) DoHttpFilter failed: %v", err)
+	}
+	if got := cache.balanceInt(balanceKey); got != 78*1000000 {
+		t.Fatalf("balance after repeat TaskQuery = %d, want 78000000", got)
+	}
+}
+
+// TestEndToEnd_AsyncTask_CreateRunningFailed_RefundPreDeduct
+// 回归测试：异步任务 TaskCreate 预扣 20 元 -> TaskQuery(Running) -> TaskQuery(Failed) 全额退回预扣的 20 元，余额恢复 100 元。
+func TestEndToEnd_AsyncTask_CreateRunningFailed_RefundPreDeduct(t *testing.T) {
+	plugin, cache, ctxCreate := newBillingTestEnv(t, 100.0)
+	balanceKey := "balance:app_billing"
+
+	// 1. TaskCreate 阶段：预扣 20 元 -> 余额 80 元
+	ctxCreate.SetLabel("billing_mode", string(context_label.BillingModeTaskCreate))
+	if err := plugin.DoHttpFilter(ctxCreate, &mockChain{}); err != nil {
+		t.Fatalf("TaskCreate DoHttpFilter failed: %v", err)
+	}
+	if got := cache.balanceInt(balanceKey); got != 80*1000000 {
+		t.Fatalf("balance after TaskCreate = %d, want 80000000", got)
+	}
+
+	// 2. TaskQuery(Running)
+	ctxRunning := newMockHttpContext(map[string]string{
+		"application":   "app_billing",
+		"api":           "api_billing",
+		"resource":      "res_billing",
+		"resource_type": "api",
+		"billing_mode":  string(context_label.BillingModeTaskQuery),
+	}, &mockResponse{statusCode: 200, body: []byte(`{"status":"running"}`)})
+	context_label.SetTaskStatusParseFunc(ctxRunning, func(ctx eocontext.EoContext) (string, error) {
+		return context_label.TaskStatusRunning, nil
+	})
+	_ = plugin.DoHttpFilter(ctxRunning, &mockChain{})
+
+	// 3. TaskQuery(Failed)：冲正退回预扣的 20 元 -> 余额恢复 100 元
+	ctxFailed := newMockHttpContext(map[string]string{
+		"application":   "app_billing",
+		"api":           "api_billing",
+		"resource":      "res_billing",
+		"resource_type": "api",
+		"billing_mode":  string(context_label.BillingModeTaskQuery),
+	}, &mockResponse{statusCode: 200, body: []byte(`{"status":"failed"}`)})
+	context_label.SetTaskStatusParseFunc(ctxFailed, func(ctx eocontext.EoContext) (string, error) {
+		return context_label.TaskStatusFailed, nil
+	})
+	if err := plugin.DoHttpFilter(ctxFailed, &mockChain{}); err != nil {
+		t.Fatalf("TaskQuery(Failed) DoHttpFilter failed: %v", err)
+	}
+	if got := cache.balanceInt(balanceKey); got != 100*1000000 {
+		t.Fatalf("balance after TaskQuery(Failed) recovery = %d, want 100000000 (100元)", got)
+	}
+}
+
+// TestEndToEnd_ImmediateSettle_Upstream5xx_RefundPreDeduct
+// 回归测试：非流式请求上游返回 5xx 时，immediateSettle 应触发冲正退回预扣金额，不能扣款。
+func TestEndToEnd_ImmediateSettle_Upstream5xx_RefundPreDeduct(t *testing.T) {
+	plugin, cache, ctx := newBillingTestEnv(t, 100.0)
+	balanceKey := "balance:app_billing"
+
+	// 模拟上游返回 502 Bad Gateway
+	ctx.Response().(*mockResponse).statusCode = http.StatusBadGateway
+
+	if err := plugin.DoHttpFilter(ctx, &mockChain{}); err != nil {
+		t.Fatalf("DoHttpFilter failed: %v", err)
+	}
+	triggerSettle(ctx)
+
+	if got := cache.balanceInt(balanceKey); got != 100*1000000 {
+		t.Fatalf("balance after upstream 502 = %d (=%.6f元), want 100000000 (100元，应全额退回预扣)", got, float64(got)/1e6)
+	}
+}
+
+// newTestAIStreamCalculator 构造一条基于流式 chunk 提取 usage.total_tokens 的 AI 计费计算器。
+func newTestAIStreamCalculator(t *testing.T) price_calcular.ICalculator {
+	t.Helper()
+	variables := price_calcular.Variables{
+		"total_tokens": {
+			Source: "response_body",
+			Type:   "integer",
+			Path:   "$.usage.total_tokens",
+		},
+	}
+	rules := []*price_calcular.Rule{
+		{
+			ID:   "rule_success",
+			Name: "AI流式规则",
+			Conditions: &price_calcular.Condition{
+				AllOf: []*price_calcular.BasicRule{
+					{
+						Key:   "total_tokens",
+						Op:    ">",
+						Value: "0",
+						Type:  "integer",
+					},
+				},
+			},
+			CostExpression:     "cost_per_call * 1.0",
+			SaleExpression:     "sale_per_call * 1.1",
+			OfficialExpression: "official_per_call * 1.2",
+		},
+	}
+	calc, err := price_calcular.NewCalculator("calc_ai_stream_test", "CNY", variables, rules)
+	if err != nil {
+		t.Fatalf("create AI stream calculator failed: %v", err)
+	}
+	return calc
+}
+
+// TestEndToEnd_AIStream_ClientDisconnect_FullRefundPreDeduct
+// 回归测试：流式请求在阶段一预扣后，客户端中途断开（stream_error=true），
+// 即使中间 chunk 曾解析出数据，AppendBodyFinish 也必须全额退回 Redis 预扣款并将计费标签清零。
+func TestEndToEnd_AIStream_ClientDisconnect_FullRefundPreDeduct(t *testing.T) {
+	plugin, cache, ctx := newBillingTestEnv(t, 100.0)
+	balanceKey := "balance:app_billing"
+
+	price_calcular.SetCalculator("ai:res_billing", newTestAIStreamCalculator(t))
+	t.Cleanup(func() { price_calcular.DelCalculator("ai:res_billing") })
+
+	ctx.SetLabel("resource_type", "ai")
+	ctx.Response().(*mockResponse).isStream = true
+
+	// 1. 执行 DoHttpFilter：阶段一预扣 20 元 -> 余额变为 80 元
+	if err := plugin.DoHttpFilter(ctx, &mockChain{}); err != nil {
+		t.Fatalf("DoHttpFilter failed: %v", err)
+	}
+	if got := cache.balanceInt(balanceKey); got != 80*1000000 {
+		t.Fatalf("balance after stream pre-deduct = %d, want 80000000 (80元)", got)
+	}
+
+	// 2. 模拟流式传输过程中收到中间 chunk，随后客户端异常断开（stream_error=true）
+	for _, sfn := range ctx.proxy.streamBodyFns {
+		_, _ = sfn(ctx, []byte(`{"usage":{"total_tokens":100}}`+"\n"))
+	}
+	// 中间 chunk 不应提前污染 sale_amount 标签
+	if gotSale := context_label.GetAmountSale(ctx); gotSale != "" {
+		t.Fatalf("sale_amount should not be set before stream finishes, got %q", gotSale)
+	}
+
+	context_label.SetStreamError(ctx, true)
+
+	// 3. 触发 SetBodyStreamWriter defer 中的 ProxyBodyFinish 回调
+	triggerSettle(ctx)
+
+	// 4. 校验：Redis 预扣的 20 元必须全额退回，余额恢复 100 元，且计费标签全部置为 "0"
+	if got := cache.balanceInt(balanceKey); got != 100*1000000 {
+		t.Fatalf("balance after stream client disconnect = %d (=%.6f元), want 100000000 (100元，应全额退回预扣)", got, float64(got)/1e6)
+	}
+	if gotSale := context_label.GetAmountSale(ctx); gotSale != "0" {
+		t.Errorf("sale_amount after stream recovery = %q, want \"0\"", gotSale)
+	}
+	if gotCost := context_label.GetAmountCost(ctx); gotCost != "0" {
+		t.Errorf("cost_amount after stream recovery = %q, want \"0\"", gotCost)
+	}
+	if gotCreditApp := ctx.GetLabel(context_label.LabelCreditApplied); gotCreditApp != "0" {
+		t.Errorf("credit_applied after stream recovery = %q, want \"0\"", gotCreditApp)
+	}
+	if gotBalApp := ctx.GetLabel(context_label.LabelBalanceApplied); gotBalApp != "0" {
+		t.Errorf("balance_applied after stream recovery = %q, want \"0\"", gotBalApp)
+	}
+}
+
+// TestEndToEnd_AIStream_FinishedWithoutUsage_FullRefundPreDeduct
+// 回归测试：流式请求中途结束未返回最终 usage（res == nil），跨账本预扣（代金券+现金）全额原路退回。
+func TestEndToEnd_AIStream_FinishedWithoutUsage_FullRefundPreDeduct(t *testing.T) {
+	plugin, cache, ctx := newBillingTestEnv(t, 100.0)
+	balanceKey := "balance:app_billing"
+	ctx.SetLabel("product", "demo_prod")
+	ctx.SetLabel("balance_target", "user_stream_no_usage")
+	ctx.SetLabel("service", "srv_stream")
+	ctx.SetLabel("resource_type", "ai")
+	ctx.Response().(*mockResponse).isStream = true
+
+	price_calcular.SetCalculator("ai:res_billing", newTestAIStreamCalculator(t))
+	t.Cleanup(func() { price_calcular.DelCalculator("ai:res_billing") })
+
+	creditRule := credit.CompileRule("coupon_stream", &credit.Config{
+		Nbf: time.Now().Unix() - 100,
+		Exp: time.Now().Unix() + 3600,
+		Filters: credit.Filters{
+			Provider: credit.RuleFilter{API: []string{"srv_stream"}},
+			Resource: credit.RuleFilter{AI: []string{"res_billing"}},
+		},
+	})
+	credit.SetRule("coupon_stream", creditRule)
+	t.Cleanup(func() { credit.DelRule("coupon_stream") })
+
+	creditKey := "demo_prod:credit:user:user_stream_no_usage"
+	cache.setCreditBalance(creditKey, "coupon_stream", 10*1000000)
+
+	// 1. 阶段一预扣 20 元：代金券 10 元扣至 0，现金扣 10 元变为 90 元
+	if err := plugin.DoHttpFilter(ctx, &mockChain{}); err != nil {
+		t.Fatalf("DoHttpFilter failed: %v", err)
+	}
+	if gotCredit := cache.creditInt(creditKey, "coupon_stream"); gotCredit != 0 {
+		t.Fatalf("credit after pre-deduct = %d, want 0", gotCredit)
+	}
+	if gotCash := cache.balanceInt(balanceKey); gotCash != 90*1000000 {
+		t.Fatalf("cash after pre-deduct = %d, want 90000000", gotCash)
+	}
+
+	// 2. 流式只收到普通文本帧，未收到包含 usage 的结束帧即断开结束
+	for _, sfn := range ctx.proxy.streamBodyFns {
+		_, _ = sfn(ctx, []byte(`{"choices":[{"delta":{"content":"hello"}}]}`+"\n"))
+	}
+	triggerSettle(ctx)
+
+	// 3. 校验：代金券恢复 10 元，现金恢复 100 元
+	if gotCredit := cache.creditInt(creditKey, "coupon_stream"); gotCredit != 10*1000000 {
+		t.Fatalf("credit after no-usage stream recovery = %d, want 10000000 (10元)", gotCredit)
+	}
+	if gotCash := cache.balanceInt(balanceKey); gotCash != 100*1000000 {
+		t.Fatalf("cash after no-usage stream recovery = %d, want 100000000 (100元)", gotCash)
+	}
+}
+
+// TestEndToEnd_AIStream_TimeoutInterrupted_FullRefundPreDeduct
+// 回归测试：AI 流式请求触发超时中断（ai_timeout=true），全额退回 Redis 预扣款。
+func TestEndToEnd_AIStream_TimeoutInterrupted_FullRefundPreDeduct(t *testing.T) {
+	plugin, cache, ctx := newBillingTestEnv(t, 100.0)
+	balanceKey := "balance:app_billing"
+
+	price_calcular.SetCalculator("ai:res_billing", newTestAIStreamCalculator(t))
+	t.Cleanup(func() { price_calcular.DelCalculator("ai:res_billing") })
+
+	ctx.SetLabel("resource_type", "ai")
+	ctx.Response().(*mockResponse).isStream = true
+
+	if err := plugin.DoHttpFilter(ctx, &mockChain{}); err != nil {
+		t.Fatalf("DoHttpFilter failed: %v", err)
+	}
+	if got := cache.balanceInt(balanceKey); got != 80*1000000 {
+		t.Fatalf("balance after pre-deduct = %d, want 80000000", got)
+	}
+
+	// 模拟 ai-proxy interruptTimeout 标记超时并置状态码为 504
+	context_label.SetAITimeoutError(ctx, context_label.ErrAITimeout)
+	ctx.Response().SetStatus(http.StatusGatewayTimeout, "Gateway Timeout")
+
+	triggerSettle(ctx)
+
+	if got := cache.balanceInt(balanceKey); got != 100*1000000 {
+		t.Fatalf("balance after AI timeout stream recovery = %d, want 100000000 (100元)", got)
+	}
+}
+
+// TestEndToEnd_RetryFailover_ReEntry_RefundFirstAttemptPreDeduct
+// 回归测试：模拟 ai-proxy 多候选重试/Failover 场景下同一请求重入 dynamic-billing：
+// 第一次尝试已预扣 20 元但因切换候选重置了 Proxy 未走结算；第二次尝试重入时必须先自动退回第一次预扣的 20 元，
+// 最终仅按第二次尝试的实际金额 22 元扣款一次（余额 100 - 22 = 78 元）。
+func TestEndToEnd_RetryFailover_ReEntry_RefundFirstAttemptPreDeduct(t *testing.T) {
+	plugin, cache, ctx := newBillingTestEnv(t, 100.0)
+	balanceKey := "balance:app_billing"
+
+	// 1. 第一次尝试：进入 dynamic-billing 预扣 20 元（余额 100 -> 80），模拟流式响应被 Failover 重置 Proxy
+	ctx.Response().(*mockResponse).isStream = true
+	if err := plugin.DoHttpFilter(ctx, &mockChain{}); err != nil {
+		t.Fatalf("Attempt 1 DoHttpFilter failed: %v", err)
+	}
+	if got := cache.balanceInt(balanceKey); got != 80*1000000 {
+		t.Fatalf("balance after Attempt 1 pre-deduct = %d, want 80000000", got)
+	}
+
+	// 2. 模拟 ai-proxy 切换到候选 2：重置 Proxy（丢弃候选 1 的回调）并再次进入 dynamic-billing
+	ctx.proxy = &mockProxy{}
+	ctx.Response().(*mockResponse).isStream = false
+	ctx.Response().(*mockResponse).statusCode = 200
+	if err := plugin.DoHttpFilter(ctx, &mockChain{}); err != nil {
+		t.Fatalf("Attempt 2 DoHttpFilter failed: %v", err)
+	}
+	triggerSettle(ctx)
+
+	// 3. 校验：候选 1 的 20 元预扣已被自动冲正退回，候选 2 结算扣款 22 元 -> 最终余额 78 元
+	want := int64(78 * 1000000)
+	if got := cache.balanceInt(balanceKey); got != want {
+		t.Fatalf("final balance after retry failover = %d (=%.6f元), want %d (78元)", got, float64(got)/1e6, want)
 	}
 }

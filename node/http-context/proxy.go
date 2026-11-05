@@ -28,7 +28,18 @@ func (r *ProxyRequest) GetStreamBodyParse() http_service.StreamParseFunc {
 
 func (r *ProxyRequest) ProxyBodyFinish(ctx http_service.IHttpContext) {
 	for i := len(r.bodyFinishes) - 1; i >= 0; i-- {
-		r.bodyFinishes[i](ctx)
+		fn := r.bodyFinishes[i]
+		if fn == nil {
+			continue
+		}
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					log.Errorf("panic in ProxyBodyFinish callback: %v", rec)
+				}
+			}()
+			fn(ctx)
+		}()
 	}
 }
 

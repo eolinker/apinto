@@ -230,10 +230,12 @@ func (ctx *HttpContext) SendTo(scheme string, node eoscContext.INode, timeout ti
 			// 流式传输，非200状态码不考虑流式传输
 			ctx.response.Response.SetStatusCode(response.StatusCode())
 			context_label.SetStreamRunning(ctx, true)
+			context_label.SetStreamError(ctx, false)
 			//ctx.SetLabel("stream_running", "true")
 			ctx.response.Response.SetBodyStreamWriter(func(w *bufio.Writer) {
 				reader := response.BodyStream()
 				defer func() {
+					ctx.proxyRequest.ProxyBodyFinish(ctx)
 					response.SetConnectionClose()
 					context_label.SetStreamRunning(ctx, false)
 					//ctx.SetLabel("stream_running", "false")
@@ -249,6 +251,7 @@ func (ctx *HttpContext) SendTo(scheme string, node eoscContext.INode, timeout ti
 							break
 						}
 						log.Errorf("stream read error: %v", err)
+						context_label.SetStreamError(ctx, true)
 						break
 					}
 					chunk := buffer[:n]
@@ -261,6 +264,7 @@ func (ctx *HttpContext) SendTo(scheme string, node eoscContext.INode, timeout ti
 					n, err = w.Write(chunk)
 					if err != nil {
 						log.Errorf("stream write error: %v", err)
+						context_label.SetStreamError(ctx, true)
 						response.SetConnectionClose()
 						break
 					}
@@ -270,11 +274,11 @@ func (ctx *HttpContext) SendTo(scheme string, node eoscContext.INode, timeout ti
 					if err != nil {
 						// 停止读取上游数据
 						log.Errorf("stream flush error: %v", err)
+						context_label.SetStreamError(ctx, true)
 						response.SetConnectionClose()
 						break
 					}
 				}
-				ctx.proxyRequest.ProxyBodyFinish(ctx)
 			})
 
 			agent.setResponseLength(-1)

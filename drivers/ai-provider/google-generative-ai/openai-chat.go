@@ -877,7 +877,15 @@ func (o *OpenAIChat) RequestConvert(ctx eocontext.EoContext, extender map[string
 	var systemParts []GeminiPart
 	for msgIdx, msg := range chatRequest.Config.Messages {
 		if msg.Role == "system" || msg.Role == "developer" {
-			systemParts = append(systemParts, GeminiPart{Text: msg.Content})
+			if len(msg.MultiContent) > 0 {
+				for _, part := range msg.MultiContent {
+					if part.Type == openai.ChatMessagePartTypeText && part.Text != "" {
+						systemParts = append(systemParts, GeminiPart{Text: part.Text})
+					}
+				}
+			} else if msg.Content != "" {
+				systemParts = append(systemParts, GeminiPart{Text: msg.Content})
+			}
 			continue
 		}
 
@@ -905,7 +913,17 @@ func (o *OpenAIChat) RequestConvert(ctx eocontext.EoContext, extender map[string
 
 		case "assistant":
 			content.Role = "model"
-			if msg.Content != "" {
+			if len(msg.MultiContent) > 0 {
+				for _, part := range msg.MultiContent {
+					if part.Type == openai.ChatMessagePartTypeText && part.Text != "" {
+						content.Parts = append(content.Parts, GeminiPart{Text: part.Text})
+					} else if part.Type == openai.ChatMessagePartTypeImageURL && part.ImageURL != nil {
+						if geminiPart, ok := convertMediaURLToGeminiPart(part.ImageURL.URL, "image/jpeg"); ok {
+							content.Parts = append(content.Parts, geminiPart)
+						}
+					}
+				}
+			} else if msg.Content != "" {
 				content.Parts = append(content.Parts, GeminiPart{Text: msg.Content})
 			}
 			var lastValidSig string

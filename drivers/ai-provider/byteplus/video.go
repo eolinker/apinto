@@ -3,13 +3,14 @@ package byteplus
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
 	ai_convert "github.com/eolinker/apinto/ai-convert"
 	context_label2 "github.com/eolinker/apinto/common/context-label"
 	eoscContext "github.com/eolinker/eosc/eocontext"
 	http_service "github.com/eolinker/eosc/eocontext/http-context"
-	"net/url"
-	"strings"
-	"time"
 )
 
 func init() {
@@ -81,6 +82,7 @@ func (v *VideoTaskCommit) RequestConvert(ctx eoscContext.EoContext, extender map
 		ctx.SetBalance(v.balanceHandler)
 	}
 	context_label2.SetBillingMode(ctx, context_label2.BillingModeTaskCreate)
+	context_label2.SetDisableStream(ctx, true)
 	context_label2.SetTaskIDSetFunc(ctx, func(ctx eoscContext.EoContext) error {
 		httpContext, err := http_service.Assert(ctx)
 		if err != nil {
@@ -162,6 +164,7 @@ func (v *VideoTaskQuery) RequestConvert(ctx eoscContext.EoContext, extender map[
 	if v.balanceHandler != nil {
 		ctx.SetBalance(v.balanceHandler)
 	}
+	context_label2.SetDisableStream(ctx, true)
 	context_label2.SetBillingMode(ctx, context_label2.BillingModeTaskQuery)
 	context_label2.SetTaskStatusParseFunc(ctx, func(ctx eoscContext.EoContext) (string, error) {
 		httpContext, err := http_service.Assert(ctx)

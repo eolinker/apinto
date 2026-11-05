@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	context_label "github.com/eolinker/apinto/common/context-label"
@@ -29,6 +30,36 @@ import (
 
 var _ http_context.HttpFilter = (*executor)(nil)
 var _ eosc.IWorker = (*executor)(nil)
+
+const (
+	ctxKeyPendingRecovery  = "dynamic_billing_pending_recovery"
+	ctxKeyPreDeductAttempt = "dynamic_billing_pre_deduct_attempt"
+)
+
+func shouldRecoverResponse(ctx http_context.IHttpContext) bool {
+	if ctx == nil {
+		return false
+	}
+	if context_label.IsStreamError(ctx) || context_label.IsAITimeout(ctx) || context_label.IsAIFailure(ctx) {
+		return true
+	}
+	if ctx.Response() != nil && (ctx.Response().StatusCode() >= 500 || ctx.Response().ResponseError() != nil) {
+		return true
+	}
+	return false
+}
+
+func resetBillingLabelsOnRecovery(ctx http_context.IHttpContext) {
+	if ctx == nil {
+		return
+	}
+	context_label.SetAmountCost(ctx, "0")
+	context_label.SetAmountSale(ctx, "0")
+	context_label.SetAmountOfficial(ctx, "0")
+	context_label.SetAmountMarked(ctx, "0")
+	context_label.SetCreditApplied(ctx, "0")
+	context_label.SetBalanceApplied(ctx, "0")
+}
 
 type executor struct {
 	drivers.WorkerBase
@@ -316,8 +347,10 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 		balanceStr, err := cache.Get(ctx.Context(), balanceKey).Result()
 		if err == nil {
 			if balanceInt, parseErr := strconv.ParseInt(balanceStr, 10, 64); parseErr == nil {
+				balance := float64(balanceInt) / 1000000.0
+				log.DebugF("[dynamic-billing] [redis-pre-check] request_id=%s, user=%s, resource=%s, balance_key=%s, current_balance=%f(%d×1e-6)",
+					ctx.RequestId(), app, resourceID, balanceKey, balance, balanceInt)
 				if balanceInt <= 0 {
-					balance := float64(balanceInt) / 1000000.0
 					log.Errorf("[resource-pricing] insufficient balance for user %s: %f", app, balance)
 					err = errors.New(`{"error":"insufficient balance"}`)
 					ctx.Response().SetStatus(http.StatusPaymentRequired, "402")
@@ -342,17 +375,47 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 	// ==========================================
 	// 7.5 阶段一 原子预扣 Pre-deduct（优先抵扣最先失效代金券，不足原子回退现金余额）
 	// ==========================================
+	// 若同一请求因上游重试/Failover 再次进入 dynamic-billing，先冲正上一轮未结算的预扣快照，防止预扣款泄漏
+	if prevRecover, ok := ctx.Value(ctxKeyPendingRecovery).(func()); ok && prevRecover != nil {
+		prevRecover()
+	}
+
+	var finishOnce sync.Once
+	settleCurrentAttempt := func(actualSale float64) {
+		finishOnce.Do(func() {
+			ctx.WithValue(ctxKeyPendingRecovery, nil)
+			if enableBilling && cache != nil {
+				settlePreDeductTwoPhase(ctx, cache, creditKey, balanceKey, preDeductKey, candidateCreditIDs, actualSale, app)
+			}
+		})
+	}
+	recoverCurrentAttempt := func() {
+		finishOnce.Do(func() {
+			ctx.WithValue(ctxKeyPendingRecovery, nil)
+			triggerRecovery(ctx, cache, creditKey, balanceKey, preDeductKey, preDeductType, preCreditID, preEstCost, app)
+		})
+	}
+
 	if enableBilling && cache != nil && isPreCheckRequired && !hasFreePricePlan(priceData) {
 		amt, rid, pdErr := calc.PreDeduct(ctx, priceData)
 		if pdErr != nil {
 			log.Errorf("[dynamic-billing] pre-deduct calculate error for resource %s: %v", resourceID, pdErr)
 		} else if amt > 0 {
+			attempt := 1
+			if prevAttempt, ok := ctx.Value(ctxKeyPreDeductAttempt).(int); ok && prevAttempt > 0 {
+				attempt = prevAttempt + 1
+			}
+			ctx.WithValue(ctxKeyPreDeductAttempt, attempt)
+
 			preDeductKey = preDeductKeyGenerator.Key(ctx, func(c eocontext.EoContext, label string) string {
 				if label == "request_id" {
 					return c.RequestId()
 				}
 				return ""
 			})
+			if attempt > 1 {
+				preDeductKey = fmt.Sprintf("%s:retry:%d", preDeductKey, attempt)
+			}
 			ttl := preDeductTTL
 			if billingMode == context_label.BillingModeTaskCreate {
 				ttl = 24 * time.Hour
@@ -367,6 +430,9 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 			preDeductType = dType
 			preCreditID = cID
 			preEstCost = amt
+			if billingMode == context_label.BillingModeImmediate {
+				ctx.WithValue(ctxKeyPendingRecovery, recoverCurrentAttempt)
+			}
 			context_label.SetAmountPreDeduct(ctx, fmt.Sprintf("%f", amt))
 			context_label.SetPreDeductKey(ctx, preDeductKey)
 			if dType == 1 && cID != "" {
@@ -386,15 +452,16 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 	// 阶段二 响应结算回调（仅对 Immediate 模式注册）
 	if billingMode == context_label.BillingModeImmediate && ctx.GetLabel("resource_type") == "api" {
 		ctx.Proxy().AppendBodyFinish(func(ctx http_context.IHttpContext) {
-			if ctx.Response().StatusCode() >= 500 || ctx.Response().ResponseError() != nil {
-				log.Warnf("[dynamic-billing] upstream 5xx/error for user %s on resource %s, triggering failure recovery", app, resourceID)
-				triggerRecovery(ctx, cache, creditKey, balanceKey, preDeductKey, preDeductType, preCreditID, preEstCost, app)
+			if shouldRecoverResponse(ctx) {
+				log.Warnf("[dynamic-billing] upstream error/stream interrupted (status=%d, err=%v, stream_error=%v, ai_timeout=%v, ai_failure=%v) for user %s on resource %s, triggering full pre-deduct recovery",
+					ctx.Response().StatusCode(), ctx.Response().ResponseError(), context_label.IsStreamError(ctx), context_label.IsAITimeout(ctx), context_label.IsAIFailure(ctx), app, resourceID)
+				recoverCurrentAttempt()
 				return
 			}
 			res, err := calc.Calculate(ctx, enableBilling, priceData)
 			if err != nil {
 				log.Errorf("[dynamic-billing] calculate error: %v", err)
-				triggerRecovery(ctx, cache, creditKey, balanceKey, preDeductKey, preDeductType, preCreditID, preEstCost, app)
+				recoverCurrentAttempt()
 				return
 			}
 			context_label.SetAmountCost(ctx, fmt.Sprintf("%f", res.Cost))
@@ -403,17 +470,16 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 			if res.Marked > 0 {
 				context_label.SetAmountMarked(ctx, fmt.Sprintf("%f", res.Marked))
 			}
-			if enableBilling && cache != nil {
-				settlePreDeductTwoPhase(ctx, cache, creditKey, balanceKey, preDeductKey, candidateCreditIDs, res.Sale, app)
-			}
+			settleCurrentAttempt(res.Sale)
 		})
 	} else if billingMode == context_label.BillingModeImmediate && ctx.GetLabel("resource_type") == "ai" {
 		var res *price_calcular.CalculateResult
 		var streamBuffer []byte
 		ctx.Proxy().AppendBodyFinish(func(ctx http_context.IHttpContext) {
-			if ctx.Response().StatusCode() >= 500 || ctx.Response().ResponseError() != nil {
-				log.Warnf("[dynamic-billing] upstream 5xx/error for user %s on ai resource %s, triggering failure recovery", app, resourceID)
-				triggerRecovery(ctx, cache, creditKey, balanceKey, preDeductKey, preDeductType, preCreditID, preEstCost, app)
+			if shouldRecoverResponse(ctx) {
+				log.Warnf("[dynamic-billing] upstream error/stream interrupted (status=%d, err=%v, stream_error=%v, ai_timeout=%v, ai_failure=%v) for user %s on ai resource %s, triggering full pre-deduct recovery",
+					ctx.Response().StatusCode(), ctx.Response().ResponseError(), context_label.IsStreamError(ctx), context_label.IsAITimeout(ctx), context_label.IsAIFailure(ctx), app, resourceID)
+				recoverCurrentAttempt()
 				return
 			}
 			if len(streamBuffer) > 0 {
@@ -433,12 +499,11 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 				if res.Marked > 0 {
 					context_label.SetAmountMarked(ctx, fmt.Sprintf("%f", res.Marked))
 				}
-				if enableBilling && cache != nil {
-					settlePreDeductTwoPhase(ctx, cache, creditKey, balanceKey, preDeductKey, candidateCreditIDs, res.Sale, app)
-				}
+				settleCurrentAttempt(res.Sale)
 			} else {
-				// 未完成实际结算：全额冲正预扣
-				triggerRecovery(ctx, cache, creditKey, balanceKey, preDeductKey, preDeductType, preCreditID, preEstCost, app)
+				// 流式请求未拿到有效 usage 或中途断开：全额退回 Redis 预扣款并重置计费标签
+				log.Warnf("[dynamic-billing] stream finished without valid usage for user %s on ai resource %s, triggering full pre-deduct recovery", app, resourceID)
+				recoverCurrentAttempt()
 			}
 		})
 		// 只有文本模型需要异步流式处理
@@ -470,7 +535,8 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 			completeData := streamBuffer[:lastNL]
 			streamBuffer = append([]byte(nil), streamBuffer[lastNL+1:]...)
 
-			// 遍历已接收完整的各行
+			// 遍历已接收完整的各行，仅更新局部变量 res，不在中间 chunk 提前写入计费标签，
+			// 防止流中途异常断开时上下文残留未结算的金额标签导致 Loki 与 Redis 账单不一致。
 			lines := strings.Split(string(completeData), "\n")
 			for _, line := range lines {
 				if strings.TrimSpace(line) == "" {
@@ -483,21 +549,6 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 				if tmp != nil {
 					res = tmp
 				}
-			}
-			if res == nil {
-				return p, nil
-			}
-			if res.Cost > 0 {
-				context_label.SetAmountCost(ctx, fmt.Sprintf("%f", res.Cost))
-			}
-			if res.Sale > 0 {
-				context_label.SetAmountSale(ctx, fmt.Sprintf("%f", res.Sale))
-			}
-			if res.Official > 0 {
-				context_label.SetAmountOfficial(ctx, fmt.Sprintf("%f", res.Official))
-			}
-			if res.Marked > 0 {
-				context_label.SetAmountMarked(ctx, fmt.Sprintf("%f", res.Marked))
 			}
 
 			return p, nil
@@ -512,7 +563,7 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 		err = next.DoChain(ctx)
 		if err != nil {
 			log.Errorf("[dynamic-billing] downstream chain forwarding error: %v", err)
-			triggerRecovery(ctx, cache, creditKey, balanceKey, preDeductKey, preDeductType, preCreditID, preEstCost, app)
+			recoverCurrentAttempt()
 			return err
 		}
 	}
@@ -521,10 +572,18 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 	// 9. 异步两阶段“生成任务 (create)”后置落盘保存
 	// ==========================================
 	if context_label.IsBillingMode(ctx, context_label.BillingModeTaskCreate) {
+		if shouldRecoverResponse(ctx) {
+			log.Warnf("[dynamic-billing] [create_task] upstream 5xx or response error (status=%d, err=%v), triggering recovery for user %s",
+				ctx.Response().StatusCode(), ctx.Response().ResponseError(), app)
+			recoverCurrentAttempt()
+			return nil
+		}
 		fn := context_label.GetTaskIDSetFunc(ctx)
 		if fn != nil {
 			err := fn(ctx)
 			if err != nil {
+				log.Warnf("[dynamic-billing] [create_task] extract task_id failed (%v), triggering recovery for user %s", err, app)
+				recoverCurrentAttempt()
 				return err
 			}
 		}
@@ -533,6 +592,7 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 			calculator := price_calcular.GetICalculator(ctx)
 			if calculator == nil {
 				log.Errorf("[dynamic-billing] calculator is nil, cannot extract variables for task info")
+				recoverCurrentAttempt()
 				ctx.Response().SetBody([]byte("{\"error\":\"calculator is nil\"}"))
 				ctx.Response().SetStatus(500, "Internal Server Error")
 				return fmt.Errorf("calculator is nil")
@@ -570,10 +630,14 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 	}
 
 	if ctx.Response().IsBodyStream() {
+		if shouldRecoverResponse(ctx) {
+			recoverCurrentAttempt()
+		}
 		return nil
 	}
 
 	// 同步结算非流式响应（Immediate 非流式请求 & TaskQuery 阶段）
+	ctx.WithValue(ctxKeyPendingRecovery, nil)
 	return e.settleBilling(ctx, calc, priceData, creditKey, balanceKey, candidateCreditIDs, preDeductKey, preDeductType, preCreditID, preEstCost, resourceID, app, cache, billingMode, isCharged, enableBilling)
 }
 
@@ -643,6 +707,12 @@ func (e *executor) getPricingData(ctx http_context.IHttpContext, cache resources
 }
 
 func (e *executor) immediateSettle(ctx http_context.IHttpContext, calc price_calcular.ICalculator, priceData *price_calcular.PricingData, creditKey, balanceKey string, candidateCreditIDs []string, preDeductKey string, preDeductType int, preCreditID string, preEstCost float64, resourceID, app string, cache resources.ICache, enableBilling bool) error {
+	if shouldRecoverResponse(ctx) {
+		log.Warnf("[dynamic-billing] upstream error/timeout in immediateSettle (status=%d, err=%v, stream_error=%v, ai_timeout=%v, ai_failure=%v), triggering recovery for user %s",
+			ctx.Response().StatusCode(), ctx.Response().ResponseError(), context_label.IsStreamError(ctx), context_label.IsAITimeout(ctx), context_label.IsAIFailure(ctx), app)
+		triggerRecovery(ctx, cache, creditKey, balanceKey, preDeductKey, preDeductType, preCreditID, preEstCost, app)
+		return nil
+	}
 	var res *price_calcular.CalculateResult
 	var err error
 	res, err = calc.Calculate(ctx, enableBilling, priceData)
@@ -690,6 +760,9 @@ func (e *executor) settleBilling(ctx http_context.IHttpContext, calc price_calcu
 		}
 		switch taskStatus {
 		case context_label.TaskStatusRunning:
+			// 任务仍在运行中，尚未进入终态，保持 TaskCreate 阶段写入的 TaskInfo（含 PreDeductKey、PricingData 等）不变，
+			// 严禁在此处用空 PreDeductKey 覆盖 Redis 中的 TaskInfo，否则后续 Success 时会丢失预扣快照导致二次扣款！
+			return nil
 		case context_label.TaskStatusSuccess:
 			isCharged = true
 			res, calcErr := calc.Calculate(ctx, enableBilling, priceData)
@@ -717,12 +790,17 @@ func (e *executor) settleBilling(ctx http_context.IHttpContext, calc price_calcu
 			if enableBilling && cache != nil {
 				triggerRecovery(ctx, cache, creditKey, balanceKey, snapshotKey, preDeductType, preCreditID, preEstCost, app)
 			}
+		default:
+			return nil
 		}
 		taskKey := e.taskKeyGenerator.Key(ctx)
 		taskInfo := TaskInfo{
-			ResourceID: resourceID,
-			App:        app,
-			IsCharged:  isCharged,
+			ResourceID:  resourceID,
+			App:         app,
+			IsCharged:   isCharged,
+			PricingData: priceData,
+			CreditKey:   creditKey,
+			BalanceKey:  balanceKey,
 			// 结算/回滚已完成后，预扣快照已被 DEL；清空 PreDeductKey，
 			// 避免后续幂等重入的 query 请求误用一个已失效的 key。
 			Cache: struct {
@@ -781,7 +859,9 @@ func executeBalanceDeduction(ctx context.Context, cache resources.ICache, balanc
 	}
 
 	// 扣款成功
-	log.DebugF("[resource-pricing] balance deducted successfully for user %s, cost=%f, key=%s, new_balance=%v", userID, cost, balanceKey, newBalance)
+	newBalInt, _ := newBalance.(int64)
+	log.DebugF("[dynamic-billing] [redis-balance-deduct] user=%s, balance_key=%s, redis_balance_deduct=%f(%d×1e-6), new_balance=%f(%d×1e-6)",
+		userID, balanceKey, cost, total, float64(newBalInt)/1000000.0, newBalInt)
 	return true
 }
 
@@ -867,13 +947,28 @@ func settlePreDeduct(ctx http_context.IHttpContext, cache resources.ICache, bala
 		return
 	}
 	// 少补时如果导致余额为负，打 warn 日志便于人工/欠费流程处理
+	var appliedDiff, newBal, preAmt int64
 	if arr, ok := raw.([]interface{}); ok && len(arr) >= 2 {
-		if nb, ok2 := arr[1].(int64); ok2 && nb < 0 {
+		appliedDiff, _ = arr[0].(int64)
+		newBal, _ = arr[1].(int64)
+		if len(arr) >= 3 {
+			preAmt, _ = arr[2].(int64)
+		}
+		if newBal < 0 {
 			log.Warnf("[dynamic-billing] balance turned negative after settle for user %s, key=%s, balance=%d(×1e6)",
-				userID, preDeductKey, nb)
+				userID, preDeductKey, newBal)
 		}
 	}
-	log.DebugF("[dynamic-billing] settled pre-deduct for user %s, actual=%f, key=%s", userID, actualSale, preDeductKey)
+	reqID := ""
+	if ctx != nil {
+		reqID = ctx.RequestId()
+	}
+	log.DebugF("[dynamic-billing] [redis-settle] request_id=%s, user=%s, pre_key=%s, balance_key=%s, pre_deduct=%f(%d×1e-6), actual_sale=%f(%d×1e-6), settle_balance_delta=%f(%d×1e-6), new_balance=%f(%d×1e-6)",
+		reqID, userID, preDeductKey, balanceKey,
+		float64(preAmt)/1000000.0, preAmt,
+		actualSale, actual,
+		float64(appliedDiff)/1000000.0, appliedDiff,
+		float64(newBal)/1000000.0, newBal)
 }
 
 // refundPreDeduct 全额退回此前的预扣金额。计算失败或未能产生实际结算时调用。
@@ -897,11 +992,24 @@ func refundPreDeduct(ctx http_context.IHttpContext, cache resources.ICache, bala
 		return {pre, nb}
 	`
 	res := cache.Run(ctx.Context(), refundLua, []string{balanceKey, preDeductKey})
-	if _, err := res.Result(); err != nil {
+	raw, err := res.Result()
+	if err != nil {
 		log.Errorf("[dynamic-billing] refund pre-deduct redis error for user %s, key=%s: %v", userID, preDeductKey, err)
 		return
 	}
-	log.DebugF("[dynamic-billing] refunded pre-deduct for user %s, key=%s", userID, preDeductKey)
+	var refundedAmt, newBal int64
+	if arr, ok := raw.([]interface{}); ok && len(arr) >= 2 {
+		refundedAmt, _ = arr[0].(int64)
+		newBal, _ = arr[1].(int64)
+	}
+	reqID := ""
+	if ctx != nil {
+		reqID = ctx.RequestId()
+	}
+	log.DebugF("[dynamic-billing] [redis-refund] request_id=%s, user=%s, pre_key=%s, balance_key=%s, redis_balance_refund=%f(%d×1e-6), new_balance=%f(%d×1e-6)",
+		reqID, userID, preDeductKey, balanceKey,
+		float64(refundedAmt)/1000000.0, refundedAmt,
+		float64(newBal)/1000000.0, newBal)
 }
 
 // executePreDeduct 以单条 Lua 脚本原子完成 "余额校验 + 余额 DECRBY N + SETEX preKey N ttl"。
@@ -957,12 +1065,15 @@ func executePreDeduct(ctx context.Context, cache resources.ICache, balanceKey, p
 		return false
 	}
 	okFlag, _ := arr[0].(int64)
+	curBal, _ := arr[1].(int64)
 	if okFlag == 0 {
 		// 余额不足
-		log.Errorf("[dynamic-billing] pre-deduct rejected: insufficient balance for user %s, amount=%f, key=%s",
-			userID, amount, preDeductKey)
+		log.Errorf("[dynamic-billing] pre-deduct rejected: insufficient balance for user %s, amount=%f(%d×1e-6), current_balance=%f(%d×1e-6), key=%s",
+			userID, amount, amt, float64(curBal)/1000000.0, curBal, preDeductKey)
 		return false
 	}
+	log.DebugF("[dynamic-billing] [redis-pre-deduct-single] user=%s, pre_key=%s, balance_key=%s, redis_balance_deduct=%f(%d×1e-6), new_balance=%f(%d×1e-6)",
+		userID, preDeductKey, balanceKey, amount, amt, float64(curBal)/1000000.0, curBal)
 	return true
 }
 
@@ -1031,7 +1142,8 @@ func executePreDeductTwoPhase(ctx context.Context, cache resources.ICache, credi
 					'balance_amount', 0
 				)
 				redis.call('expire', preKey, ttl)
-				return {1, 1, targetCid, nb, 0}
+				local bBal = tonumber(redis.call('get', balanceKey) or "0")
+				return {1, 1, targetCid, nb, bBal, amt, 0}
 			else
 				-- 1.2 代金券余额不足预扣金额：代金券扣到 0，不足部分检查并扣减现金余额
 				local remainAmt = amt - targetCBal
@@ -1047,10 +1159,10 @@ func executePreDeductTwoPhase(ctx context.Context, cache resources.ICache, credi
 						'balance_amount', remainAmt
 					)
 					redis.call('expire', preKey, ttl)
-					return {1, 3, targetCid, 0, nb}
+					return {1, 3, targetCid, 0, nb, targetCBal, remainAmt}
 				else
 					-- 代金券+现金余额总额不足预扣金额：原子阻断
-					return {0, 0, '', targetCBal, bBal}
+					return {0, 0, '', targetCBal, bBal, 0, 0}
 				end
 			end
 		else
@@ -1066,10 +1178,10 @@ func executePreDeductTwoPhase(ctx context.Context, cache resources.ICache, credi
 					'balance_amount', amt
 				)
 				redis.call('expire', preKey, ttl)
-				return {1, 2, '', 0, nb}
+				return {1, 2, '', 0, nb, 0, amt}
 			else
 				-- 现金余额不足，阻断
-				return {0, 0, '', 0, bBal}
+				return {0, 0, '', 0, bBal, 0, 0}
 			end
 		end
 	`
@@ -1095,13 +1207,40 @@ func executePreDeductTwoPhase(ctx context.Context, cache resources.ICache, credi
 	}
 
 	okFlag, _ := arr[0].(int64)
+	var newCreditBal, newCashBal int64
+	if len(arr) >= 4 {
+		newCreditBal, _ = arr[3].(int64)
+	}
+	if len(arr) >= 5 {
+		newCashBal, _ = arr[4].(int64)
+	}
 	if okFlag == 0 {
-		log.Errorf("[dynamic-billing] pre-deduct rejected: insufficient credit and balance for user %s, amount=%f", userID, amount)
+		log.Errorf("[dynamic-billing] pre-deduct rejected: insufficient credit and balance for user %s, amount=%f(%d×1e-6), credit_balance=%f(%d×1e-6), cash_balance=%f(%d×1e-6)",
+			userID, amount, amt, float64(newCreditBal)/1000000.0, newCreditBal, float64(newCashBal)/1000000.0, newCashBal)
 		return false, 0, ""
 	}
 
 	deductType, _ := arr[1].(int64)
 	creditID, _ := arr[2].(string)
+	var creditDeduct, balanceDeduct int64
+	if len(arr) >= 7 {
+		creditDeduct, _ = arr[5].(int64)
+		balanceDeduct, _ = arr[6].(int64)
+	} else {
+		switch deductType {
+		case 1:
+			creditDeduct = amt
+		case 2:
+			balanceDeduct = amt
+		}
+	}
+	log.DebugF("[dynamic-billing] [redis-pre-deduct] user=%s, pre_key=%s, balance_key=%s, credit_key=%s, deduct_type=%d, credit_id=%s, pre_deduct_amount=%f(%d×1e-6), redis_credit_deduct=%f(%d×1e-6), redis_balance_deduct=%f(%d×1e-6), new_credit_balance=%f(%d×1e-6), new_balance=%f(%d×1e-6)",
+		userID, preDeductKey, balanceKey, creditKey, deductType, creditID,
+		amount, amt,
+		float64(creditDeduct)/1000000.0, creditDeduct,
+		float64(balanceDeduct)/1000000.0, balanceDeduct,
+		float64(newCreditBal)/1000000.0, newCreditBal,
+		float64(newCashBal)/1000000.0, newCashBal)
 	return true, int(deductType), creditID
 }
 
@@ -1131,6 +1270,11 @@ func settlePreDeductTwoPhase(ctx http_context.IHttpContext, cache resources.ICac
 	}
 	actual := int64(math.Round(actualSale * 1000000))
 
+	reqID := ""
+	if ctx != nil {
+		reqID = ctx.RequestId()
+	}
+
 	if preDeductKey == "" {
 		// 无预扣快照，退化为直接抵扣（同样遵循券扣到0不足扣现金）
 		if actual <= 0 {
@@ -1155,17 +1299,18 @@ func settlePreDeductTwoPhase(ctx http_context.IHttpContext, cache resources.ICac
 
 			if targetCid ~= "" then
 				if targetCBal >= actual then
-					local nb = redis.call('hincrby', creditKey, targetCid, -actual)
-					return {1, 1, targetCid, actual, 0}
+					local nc = redis.call('hincrby', creditKey, targetCid, -actual)
+					local nb = tonumber(redis.call('get', balanceKey) or "0")
+					return {1, 1, targetCid, actual, 0, nb, nc}
 				else
 					local remain = actual - targetCBal
 					redis.call('hincrby', creditKey, targetCid, -targetCBal)
 					local nb = redis.call('decrby', balanceKey, remain)
-					return {1, 3, targetCid, targetCBal, remain, nb}
+					return {1, 3, targetCid, targetCBal, remain, nb, 0}
 				end
 			else
 				local nb = redis.call('decrby', balanceKey, actual)
-				return {1, 2, '', 0, actual, nb}
+				return {1, 2, '', 0, actual, nb, 0}
 			end
 		`
 		args := make([]interface{}, 0, 1+len(candidateCreditIDs))
@@ -1182,6 +1327,17 @@ func settlePreDeductTwoPhase(ctx http_context.IHttpContext, cache resources.ICac
 		if arr, ok := raw.([]interface{}); ok && len(arr) >= 4 {
 			settleDType, _ := arr[1].(int64)
 			usedCID, _ := arr[2].(string)
+			var creditAmt, balanceAmt, newCashBal, newCreditBal int64
+			if len(arr) >= 5 {
+				creditAmt, _ = arr[3].(int64)
+				balanceAmt, _ = arr[4].(int64)
+			}
+			if len(arr) >= 6 {
+				newCashBal, _ = arr[5].(int64)
+			}
+			if len(arr) >= 7 {
+				newCreditBal, _ = arr[6].(int64)
+			}
 			switch settleDType {
 			case 1:
 				context_label.SetDeductType(ctx, context_label.DeductTypeCredit)
@@ -1199,11 +1355,16 @@ func settlePreDeductTwoPhase(ctx http_context.IHttpContext, cache resources.ICac
 				if usedCID != "" {
 					context_label.SetCreditID(ctx, usedCID)
 				}
-				creditAmt, _ := arr[3].(int64)
-				balanceAmt, _ := arr[4].(int64)
 				context_label.SetCreditApplied(ctx, fmt.Sprintf("%f", float64(creditAmt)/1000000.0))
 				context_label.SetBalanceApplied(ctx, fmt.Sprintf("%f", float64(balanceAmt)/1000000.0))
 			}
+			log.DebugF("[dynamic-billing] [redis-direct-deduct] request_id=%s, user=%s, balance_key=%s, credit_key=%s, deduct_type=%d, credit_id=%s, actual_sale=%f(%d×1e-6), redis_credit_deduct=%f(%d×1e-6), redis_balance_deduct=%f(%d×1e-6), new_credit_balance=%f(%d×1e-6), new_balance=%f(%d×1e-6)",
+				reqID, userID, balanceKey, creditKey, settleDType, usedCID,
+				actualSale, actual,
+				float64(creditAmt)/1000000.0, creditAmt,
+				float64(balanceAmt)/1000000.0, balanceAmt,
+				float64(newCreditBal)/1000000.0, newCreditBal,
+				float64(newCashBal)/1000000.0, newCashBal)
 		}
 		return
 	}
@@ -1234,7 +1395,8 @@ func settlePreDeductTwoPhase(ctx http_context.IHttpContext, cache resources.ICac
 
 		if dType == 0 or preAmt == 0 then
 			-- 快照不存在或已被结算过，幂等直接返回
-			return {1, 0, '', 0, 0}
+			local nb = tonumber(redis.call('get', balanceKey) or "0")
+			return {1, 0, '', 0, 0, nb, 0, 0, 0, 0}
 		end
 
 		local diff = actual - preAmt
@@ -1244,16 +1406,21 @@ func settlePreDeductTwoPhase(ctx http_context.IHttpContext, cache resources.ICac
 			if diff <= 0 then
 				-- 多退：退还代金券
 				local refund = -diff
+				local nc = 0
 				if refund > 0 then
-					redis.call('hincrby', creditKey, cid, refund)
+					nc = redis.call('hincrby', creditKey, cid, refund)
+				else
+					nc = tonumber(redis.call('hget', creditKey, cid) or "0")
 				end
-				return {1, 1, cid, actual, 0}
+				local nb = tonumber(redis.call('get', balanceKey) or "0")
+				return {1, 1, cid, actual, 0, nb, preAmt, diff, 0, nc}
 			else
 				-- 少补：diff > 0，优先追加代金券
 				local cBal = tonumber(redis.call('hget', creditKey, cid) or "0")
 				if cBal >= diff then
-					redis.call('hincrby', creditKey, cid, -diff)
-					return {1, 1, cid, actual, 0}
+					local nc = redis.call('hincrby', creditKey, cid, -diff)
+					local nb = tonumber(redis.call('get', balanceKey) or "0")
+					return {1, 1, cid, actual, 0, nb, preAmt, diff, 0, nc}
 				else
 					-- 代金券不足：代金券清零，剩余差额转扣主账户现金余额（允许透支为负）
 					local deductCredit = cBal
@@ -1264,7 +1431,7 @@ func settlePreDeductTwoPhase(ctx http_context.IHttpContext, cache resources.ICac
 					end
 					local remainDiff = diff - deductCredit
 					local nb = redis.call('decrby', balanceKey, remainDiff)
-					return {1, 3, cid, preAmt + deductCredit, remainDiff, nb}
+					return {1, 3, cid, preAmt + deductCredit, remainDiff, nb, preAmt, deductCredit, remainDiff, 0}
 				end
 			end
 		elseif dType == 3 then
@@ -1273,21 +1440,23 @@ func settlePreDeductTwoPhase(ctx http_context.IHttpContext, cache resources.ICac
 				-- 多退：优先退还现金，现金退完仍有多余退代金券
 				local refund = -diff
 				if refund <= preBalanceAmt then
-					redis.call('incrby', balanceKey, refund)
+					local nb = redis.call('incrby', balanceKey, refund)
 					local actualBalance = preBalanceAmt - refund
-					return {1, 3, cid, preCreditAmt, actualBalance}
+					local nc = tonumber(redis.call('hget', creditKey, cid) or "0")
+					return {1, 3, cid, preCreditAmt, actualBalance, nb, preAmt, 0, -refund, nc}
 				else
-					redis.call('incrby', balanceKey, preBalanceAmt)
+					local nb = redis.call('incrby', balanceKey, preBalanceAmt)
 					local remainRefund = refund - preBalanceAmt
-					redis.call('hincrby', creditKey, cid, remainRefund)
-					return {1, 1, cid, actual, 0}
+					local nc = redis.call('hincrby', creditKey, cid, remainRefund)
+					return {1, 1, cid, actual, 0, nb, preAmt, -remainRefund, -preBalanceAmt, nc}
 				end
 			elseif diff > 0 then
 				-- 少补：优先尝试追加代金券
 				local cBal = tonumber(redis.call('hget', creditKey, cid) or "0")
 				if cBal >= diff then
-					redis.call('hincrby', creditKey, cid, -diff)
-					return {1, 3, cid, preCreditAmt + diff, preBalanceAmt}
+					local nc = redis.call('hincrby', creditKey, cid, -diff)
+					local nb = tonumber(redis.call('get', balanceKey) or "0")
+					return {1, 3, cid, preCreditAmt + diff, preBalanceAmt, nb, preAmt, diff, 0, nc}
 				else
 					local deductCredit = cBal
 					if deductCredit > 0 then
@@ -1297,19 +1466,23 @@ func settlePreDeductTwoPhase(ctx http_context.IHttpContext, cache resources.ICac
 					end
 					local remainDiff = diff - deductCredit
 					local nb = redis.call('decrby', balanceKey, remainDiff)
-					return {1, 3, cid, preCreditAmt + deductCredit, preBalanceAmt + remainDiff, nb}
+					return {1, 3, cid, preCreditAmt + deductCredit, preBalanceAmt + remainDiff, nb, preAmt, deductCredit, remainDiff, 0}
 				end
 			else
 				-- 等额
-				return {1, 3, cid, preCreditAmt, preBalanceAmt}
+				local nb = tonumber(redis.call('get', balanceKey) or "0")
+				local nc = tonumber(redis.call('hget', creditKey, cid) or "0")
+				return {1, 3, cid, preCreditAmt, preBalanceAmt, nb, preAmt, 0, 0, nc}
 			end
 		else
 			-- 原预扣为纯现金 (dType == 2)
+			local nb = 0
 			if diff ~= 0 then
-				local nb = redis.call('decrby', balanceKey, diff)
-				return {1, 2, '', 0, actual, nb}
+				nb = redis.call('decrby', balanceKey, diff)
+			else
+				nb = tonumber(redis.call('get', balanceKey) or "0")
 			end
-			return {1, 2, '', 0, actual}
+			return {1, 2, '', 0, actual, nb, preAmt, 0, diff, 0}
 		end
 	`
 
@@ -1328,9 +1501,24 @@ func settlePreDeductTwoPhase(ctx http_context.IHttpContext, cache resources.ICac
 	}
 
 	// 记录计费结算上下文标签
+	var settleDType, totalCreditAmt, totalBalanceAmt, newCashBal, preAmt, creditDelta, balanceDelta, newCreditBal int64
+	var usedCID string
 	if arr, ok := raw.([]interface{}); ok && len(arr) >= 4 {
-		settleDType, _ := arr[1].(int64)
-		usedCID, _ := arr[2].(string)
+		settleDType, _ = arr[1].(int64)
+		usedCID, _ = arr[2].(string)
+		if len(arr) >= 5 {
+			totalCreditAmt, _ = arr[3].(int64)
+			totalBalanceAmt, _ = arr[4].(int64)
+		}
+		if len(arr) >= 6 {
+			newCashBal, _ = arr[5].(int64)
+		}
+		if len(arr) >= 10 {
+			preAmt, _ = arr[6].(int64)
+			creditDelta, _ = arr[7].(int64)
+			balanceDelta, _ = arr[8].(int64)
+			newCreditBal, _ = arr[9].(int64)
+		}
 		switch settleDType {
 		case 1:
 			// 全额代金券抵扣
@@ -1345,34 +1533,44 @@ func settlePreDeductTwoPhase(ctx http_context.IHttpContext, cache resources.ICac
 			context_label.SetDeductType(ctx, context_label.DeductTypeBalance)
 			context_label.SetCreditApplied(ctx, "0")
 			context_label.SetBalanceApplied(ctx, fmt.Sprintf("%f", actualSale))
+			if len(arr) >= 6 && newCashBal < 0 {
+				log.Warnf("[dynamic-billing] balance turned negative after cash settlement for user %s: balance=%d(×1e6)",
+					userID, newCashBal)
+			}
 		case 3:
 			// 跨账本抵扣：代金券不足清零 + 主账户现金转扣
 			context_label.SetDeductType(ctx, context_label.DeductTypeCombined)
 			if usedCID != "" {
 				context_label.SetCreditID(ctx, usedCID)
 			}
-			creditAmt, _ := arr[3].(int64)
-			balanceAmt, _ := arr[4].(int64)
-			context_label.SetCreditApplied(ctx, fmt.Sprintf("%f", float64(creditAmt)/1000000.0))
-			context_label.SetBalanceApplied(ctx, fmt.Sprintf("%f", float64(balanceAmt)/1000000.0))
-			if len(arr) >= 6 {
-				if nb, ok2 := arr[5].(int64); ok2 && nb < 0 {
-					log.Warnf("[dynamic-billing] balance turned negative after cross-ledger settlement for user %s: balance=%d(×1e6)",
-						userID, nb)
-				}
+			context_label.SetCreditApplied(ctx, fmt.Sprintf("%f", float64(totalCreditAmt)/1000000.0))
+			context_label.SetBalanceApplied(ctx, fmt.Sprintf("%f", float64(totalBalanceAmt)/1000000.0))
+			if len(arr) >= 6 && newCashBal < 0 {
+				log.Warnf("[dynamic-billing] balance turned negative after cross-ledger settlement for user %s: balance=%d(×1e6)",
+					userID, newCashBal)
 			}
 		}
 	}
-	log.DebugF("[dynamic-billing] settled pre-deduct two-phase for user %s, actual=%f, key=%s", userID, actualSale, preDeductKey)
+	log.DebugF("[dynamic-billing] [redis-settle-two-phase] request_id=%s, user=%s, pre_key=%s, balance_key=%s, credit_key=%s, deduct_type=%d, credit_id=%s, pre_deduct=%f(%d×1e-6), actual_sale=%f(%d×1e-6), settle_credit_delta=%f(%d×1e-6), settle_balance_delta=%f(%d×1e-6), total_credit_applied=%f(%d×1e-6), total_balance_applied=%f(%d×1e-6), new_credit_balance=%f(%d×1e-6), new_balance=%f(%d×1e-6)",
+		reqID, userID, preDeductKey, balanceKey, creditKey, settleDType, usedCID,
+		float64(preAmt)/1000000.0, preAmt,
+		actualSale, actual,
+		float64(creditDelta)/1000000.0, creditDelta,
+		float64(balanceDelta)/1000000.0, balanceDelta,
+		float64(totalCreditAmt)/1000000.0, totalCreditAmt,
+		float64(totalBalanceAmt)/1000000.0, totalBalanceAmt,
+		float64(newCreditBal)/1000000.0, newCreditBal,
+		float64(newCashBal)/1000000.0, newCashBal)
 }
 
 // =========================================================================
 // 7.4 异常容错与冲正补偿 Failure Recovery (全额回滚与指数退避重试)
 // =========================================================================
 
-// triggerRecovery 触发冲正补偿：先进行即时冲正，若失败入队后台异步退避重试
+// triggerRecovery 触发冲正补偿：重置计费标签并先进行即时冲正，若失败入队后台异步退避重试
 func triggerRecovery(ctx http_context.IHttpContext, cache resources.ICache, creditKey, balanceKey, preDeductKey string, deductType int, creditID string, estCost float64, userID string) {
-	if cache == nil || estCost <= 0 {
+	resetBillingLabelsOnRecovery(ctx)
+	if cache == nil || preDeductKey == "" || estCost <= 0 {
 		return
 	}
 	ok := executeRecovery(ctx.Context(), cache, creditKey, balanceKey, preDeductKey, deductType, creditID, estCost, userID)
@@ -1394,7 +1592,7 @@ func triggerRecovery(ctx http_context.IHttpContext, cache resources.ICache, cred
 
 // executeRecovery 执行单次冲正原子 Lua：全额退还原预扣额度并删除预扣快照
 func executeRecovery(ctx context.Context, cache resources.ICache, creditKey, balanceKey, preDeductKey string, deductType int, creditID string, estCost float64, userID string) bool {
-	if cache == nil {
+	if cache == nil || preDeductKey == "" {
 		return false
 	}
 	recoveryLua := `
@@ -1403,8 +1601,11 @@ func executeRecovery(ctx context.Context, cache resources.ICache, creditKey, bal
 		local preKey = KEYS[3]
 		local fallbackAmt = tonumber(ARGV[1])
 
-		-- 读取并原子删除快照，防止重复冲正
+		-- 读取并原子删除快照，防止重复冲正或结算后误冲正
 		local snap = redis.call('hmget', preKey, 'deduct_type', 'credit_id', 'amount', 'credit_amount', 'balance_amount')
+		if not snap[1] then
+			return {0, 0, '', 0, 0, 0, 0}
+		end
 		redis.call('del', preKey)
 
 		local dType = tonumber(snap[1] or ARGV[2])
@@ -1415,35 +1616,68 @@ func executeRecovery(ctx context.Context, cache resources.ICache, creditKey, bal
 
 		if dType == 3 then
 			-- 跨账本组合预扣：分别原路退回代金券与现金
+			local nc = 0
+			local nb = 0
 			if creditAmt > 0 and cid ~= "" then
-				redis.call('hincrby', creditKey, cid, creditAmt)
+				nc = redis.call('hincrby', creditKey, cid, creditAmt)
+			elseif cid ~= "" then
+				nc = tonumber(redis.call('hget', creditKey, cid) or "0")
 			end
 			if balanceAmt > 0 then
-				redis.call('incrby', balanceKey, balanceAmt)
+				nb = redis.call('incrby', balanceKey, balanceAmt)
+			else
+				nb = tonumber(redis.call('get', balanceKey) or "0")
 			end
-			return 1
+			return {1, dType, cid, creditAmt, balanceAmt, nc, nb}
 		elseif dType == 1 and cid ~= "" then
 			local refund = creditAmt
 			if refund <= 0 then refund = amt end
+			local nc = 0
 			if refund > 0 then
-				redis.call('hincrby', creditKey, cid, refund)
+				nc = redis.call('hincrby', creditKey, cid, refund)
+			else
+				nc = tonumber(redis.call('hget', creditKey, cid) or "0")
 			end
-			return 1
+			local nb = tonumber(redis.call('get', balanceKey) or "0")
+			return {1, dType, cid, refund, 0, nc, nb}
 		else
 			local refund = balanceAmt
 			if refund <= 0 then refund = amt end
+			local nb = 0
 			if refund > 0 then
-				redis.call('incrby', balanceKey, refund)
+				nb = redis.call('incrby', balanceKey, refund)
+			else
+				nb = tonumber(redis.call('get', balanceKey) or "0")
 			end
-			return 1
+			return {1, dType, cid, 0, refund, 0, nb}
 		end
 	`
 	amt := int64(math.Round(estCost * 1000000))
 	res := cache.Run(ctx, recoveryLua, []string{creditKey, balanceKey, preDeductKey}, amt, deductType, creditID)
-	if _, err := res.Result(); err != nil {
+	raw, err := res.Result()
+	if err != nil {
 		log.Errorf("[dynamic-billing] recovery redis error for user %s, key=%s: %v", userID, preDeductKey, err)
 		return false
 	}
+	var recDType, refundCredit, refundBalance, newCreditBal, newCashBal int64
+	recCID := creditID
+	if arr, ok := raw.([]interface{}); ok && len(arr) >= 5 {
+		recDType, _ = arr[1].(int64)
+		recCID, _ = arr[2].(string)
+		refundCredit, _ = arr[3].(int64)
+		refundBalance, _ = arr[4].(int64)
+		if len(arr) >= 7 {
+			newCreditBal, _ = arr[5].(int64)
+			newCashBal, _ = arr[6].(int64)
+		}
+	}
+	log.DebugF("[dynamic-billing] [redis-recovery] user=%s, pre_key=%s, balance_key=%s, credit_key=%s, deduct_type=%d, credit_id=%s, est_cost=%f(%d×1e-6), redis_credit_refund=%f(%d×1e-6), redis_balance_refund=%f(%d×1e-6), new_credit_balance=%f(%d×1e-6), new_balance=%f(%d×1e-6)",
+		userID, preDeductKey, balanceKey, creditKey, recDType, recCID,
+		estCost, amt,
+		float64(refundCredit)/1000000.0, refundCredit,
+		float64(refundBalance)/1000000.0, refundBalance,
+		float64(newCreditBal)/1000000.0, newCreditBal,
+		float64(newCashBal)/1000000.0, newCashBal)
 	log.Infof("[dynamic-billing] successfully recovered pre-deduct %f for user %s, key=%s", estCost, userID, preDeductKey)
 	return true
 }

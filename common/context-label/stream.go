@@ -10,7 +10,26 @@ const (
 	LabelCurrentRunning = "current_running"
 	LabelDisableStream  = "disable_stream"
 	LabelStreamJsonBody = "stream_json_body"
+	LabelStreamError    = "stream_error"
 )
+
+func IsStreamError(ctx eocontext.EoContext) bool {
+	if ctx == nil {
+		return false
+	}
+	return ctx.GetLabel(LabelStreamError) == "true"
+}
+
+func SetStreamError(ctx eocontext.EoContext, hasError bool) {
+	if ctx == nil {
+		return
+	}
+	value := "false"
+	if hasError {
+		value = "true"
+	}
+	ctx.SetLabel(LabelStreamError, value)
+}
 
 func IsStreamRunning(ctx eocontext.EoContext) bool {
 	value := ctx.GetLabel(LabelStreamRunning)

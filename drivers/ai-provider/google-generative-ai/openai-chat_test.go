@@ -1316,3 +1316,52 @@ func TestRequestConvertVideoContent(t *testing.T) {
 		t.Errorf("unexpected part[3] InlineData: %+v", parts[3].InlineData)
 	}
 }
+
+func TestRequestConvertAssistantMultiContentAndVideo(t *testing.T) {
+	chat, err := NewOpenAIChat("google", "test-key", "", ai_convert.ModelTypeOpenAIChat, 5*time.Second)
+	if err != nil {
+		t.Fatalf("failed to create OpenAIChat: %v", err)
+	}
+
+	rawReq := []byte(`{"model":"Google\/gemini-4-argon","messages":[{"role":"user","content":[{"type":"text","text":"\u6d4b\u8bd5"}]},{"role":"assistant","content":[{"type":"text","text":"\u6d4b\u8bd5\u6210\u529f\uff01\u4f60\u597d\uff0c\u6211\u662f\u4eba\u5de5\u667a\u80fd\u52a9\u624b\uff0c\u8bf7\u95ee\u6709\u4ec0\u4e48\u6211\u53ef\u4ee5\u5e2e\u4f60\u7684\u5417\uff1f"}]},{"role":"user","content":[{"type":"text","text":"\u89e3\u6790\u89c6\u9891"},{"type":"image_url","image_url":{"url":"https:\/\/game.cyxinglian.com\/static\/oss\/scriptPm\/file\/2026-11-04\/7fee298ee9b0ff43c25ba6c9887fa98c.mp4"}},{"type":"image_url","image_url":{"url":"https:\/\/game.cyxinglian.com\/static\/oss\/scriptPm\/file\/2026-11-04\/13cb3538cbd1ab6dd2b32eae571a4baa.mp4"}}]}],"stream":false,"stream_options":{"include_usage":true},"temperature":0.7,"video_understanding_strength":"max"}`)
+
+	mCtx := &mockHttpContext{
+		proxy: &mockRequest{
+			header: &mockHeader{},
+			body: &mockBody{
+				body: rawReq,
+			},
+			uri: &mockURI{},
+		},
+		requestId: "req-assistant-multicontent-test",
+	}
+	ai_convert.SetAIModel(mCtx, "Google/gemini-4-argon")
+
+	if err := chat.RequestConvert(mCtx, map[string]interface{}{}); err != nil {
+		t.Fatalf("RequestConvert failed: %v", err)
+	}
+
+	var geminiReq GeminiRequest
+	if err := json.Unmarshal(mCtx.proxy.body.body, &geminiReq); err != nil {
+		t.Fatalf("failed to unmarshal GeminiRequest: %v", err)
+	}
+
+	if len(geminiReq.Contents) != 3 {
+		t.Fatalf("expected 3 contents (user, model, user), got %d: %+v", len(geminiReq.Contents), geminiReq.Contents)
+	}
+
+	if geminiReq.Contents[1].Role != "model" || len(geminiReq.Contents[1].Parts) != 1 || geminiReq.Contents[1].Parts[0].Text == "" {
+		t.Errorf("expected assistant MultiContent to be preserved as model part, got %+v", geminiReq.Contents[1])
+	}
+
+	lastParts := geminiReq.Contents[2].Parts
+	if len(lastParts) != 3 {
+		t.Fatalf("expected 3 parts in last user message, got %d", len(lastParts))
+	}
+	if lastParts[1].FileData == nil || lastParts[1].FileData.MimeType != "video/mp4" {
+		t.Errorf("expected video/mp4 FileData in part 1, got %+v", lastParts[1].FileData)
+	}
+	if lastParts[2].FileData == nil || lastParts[2].FileData.MimeType != "video/mp4" {
+		t.Errorf("expected video/mp4 FileData in part 2, got %+v", lastParts[2].FileData)
+	}
+}
