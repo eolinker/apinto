@@ -38,6 +38,11 @@ const (
 	ModelTypeVideoTaskCommit ModelType = "video-task-commit"
 	//ModelTypeVideoTaskQuery 查询视频
 	ModelTypeVideoTaskQuery ModelType = "video-task-query"
+
+	//ModelTypeMusicTaskCommit 音频生成任务
+	ModelTypeMusicTaskCommit ModelType = "music-task-commit"
+	//ModelTypeMusicTaskQuery 查询音频
+	ModelTypeMusicTaskQuery ModelType = "music-task-query"
 )
 
 var validModelType = map[ModelType]struct{}{

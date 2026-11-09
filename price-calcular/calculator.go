@@ -214,9 +214,15 @@ func (c *Calculator) Calculate(ctx eocontext.EoContext, enableBalance bool, pric
 	if len(rules) < 1 {
 		return nil, errors.New("no pricing rules configured")
 	}
-
 	// 动态抓取当前 EoContext 下的所有已配置变量集
-	vars := extractor.ExtractAll(ctx)
+	vars := make(map[string]interface{})
+	if extractor != nil {
+		tmp := extractor.ExtractAll(ctx)
+		if tmp != nil {
+			vars = tmp
+		}
+	}
+
 	if len(vars) < 1 {
 		return nil, errors.New("no context variables extracted")
 	}
@@ -295,7 +301,13 @@ func (c *Calculator) CalculateFromChunk(ctx eocontext.EoContext, enableBalance b
 	}
 
 	// 从流式 Chunk 里解包和转换出最新的计量参数变量集
-	newVars := extractor.ExtractAllFromChunk(ctx, chunk)
+	newVars := make(map[string]interface{})
+	if extractor != nil {
+		tmp := extractor.ExtractAllFromChunk(ctx, chunk)
+		if tmp != nil {
+			newVars = tmp
+		}
+	}
 	if len(newVars) < 1 {
 		return nil, nil
 	}
@@ -524,9 +536,12 @@ func (c *Calculator) PreDeduct(ctx eocontext.EoContext, pricingData *PricingData
 
 		extractor = calculator.VariablesExtractor()
 	}
-	vars := extractor.ExtractAll(ctx)
-	if vars == nil {
-		vars = make(map[string]interface{})
+	vars := make(map[string]interface{})
+	if extractor != nil {
+		tmp := extractor.ExtractAll(ctx)
+		if tmp != nil {
+			vars = tmp
+		}
 	}
 	oldVar := context_label.GetPriceVariables(ctx)
 	for k, v := range oldVar {

@@ -5,10 +5,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	context_label2 "github.com/eolinker/apinto/common/context-label"
 	"net/url"
 	"strings"
 	"time"
+
+	context_label2 "github.com/eolinker/apinto/common/context-label"
 
 	ai_convert "github.com/eolinker/apinto/ai-convert"
 	"github.com/eolinker/apinto/encoder"
@@ -245,24 +246,22 @@ func convertOpenAIToAnthropic(req *openai.ChatCompletionRequest) *anthropicReque
 					Input: input,
 				})
 			}
-			if len(blocks) > 0 {
-				out.Messages = append(out.Messages, anthropicMessage{Role: "assistant", Content: blocks})
-			}
+			appendAnthropicMessage(&out.Messages, "assistant", blocks)
 		case "tool":
 			// tool result must be sent as a user message in Anthropic format.
-			out.Messages = append(out.Messages, anthropicMessage{
-				Role: "user",
-				Content: []anthropicContentBlock{{
-					Type:      "tool_result",
-					ToolUseID: msg.ToolCallID,
-					Content:   msg.Content,
-				}},
-			})
+			// Multiple consecutive tool messages must be merged into a single user message
+			// so that all tool_result blocks directly follow the assistant's tool_use message.
+			var toolContent interface{} = msg.Content
+			if len(msg.MultiContent) > 0 {
+				toolContent = convertUserContent(msg)
+			}
+			appendAnthropicMessage(&out.Messages, "user", []anthropicContentBlock{{
+				Type:      "tool_result",
+				ToolUseID: msg.ToolCallID,
+				Content:   toolContent,
+			}})
 		default: // user
-			out.Messages = append(out.Messages, anthropicMessage{
-				Role:    "user",
-				Content: convertUserContent(msg),
-			})
+			appendAnthropicMessage(&out.Messages, "user", convertUserContent(msg))
 		}
 	}
 	out.System = systemBuilder.String()
@@ -293,6 +292,21 @@ func convertOpenAIToAnthropic(req *openai.ChatCompletionRequest) *anthropicReque
 	}
 
 	return out
+}
+
+func appendAnthropicMessage(messages *[]anthropicMessage, role string, blocks []anthropicContentBlock) {
+	if len(blocks) == 0 {
+		return
+	}
+	n := len(*messages)
+	if n > 0 && (*messages)[n-1].Role == role {
+		(*messages)[n-1].Content = append((*messages)[n-1].Content, blocks...)
+		return
+	}
+	*messages = append(*messages, anthropicMessage{
+		Role:    role,
+		Content: blocks,
+	})
 }
 
 func convertUserContent(msg openai.ChatCompletionMessage) []anthropicContentBlock {

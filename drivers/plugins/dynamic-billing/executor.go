@@ -600,6 +600,10 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 			extractor = calculator.VariablesExtractor()
 		}
 		taskInfoKey := e.taskKeyGenerator.Key(ctx)
+		vars := make(map[string]interface{})
+		if extractor != nil {
+			vars = extractor.ExtractAll(ctx)
+		}
 		info := TaskInfo{
 			ResourceID:   resourceID,
 			App:          app,
@@ -609,7 +613,7 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 			EstCost:      preEstCost,
 			CreditKey:    creditKey,
 			BalanceKey:   balanceKey,
-			Variables:    extractor.ExtractAll(ctx),
+			Variables:    vars,
 		}
 
 		// 获取并固化当前的定价配置数据，确保 query 阶段计费的一致性，防止中途价格配置变更
