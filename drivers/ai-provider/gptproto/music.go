@@ -251,20 +251,23 @@ func (v *MusicTaskQuery) RequestConvert(ctx eoscContext.EoContext, extender map[
 			return "", err
 		}
 		body := httpContext.Response().GetBody()
-		var resp TaskQueryResponse
+		var resp TaskCommitResponse
 		err = json.Unmarshal(body, &resp)
 		if err != nil {
 			return "", err
 		}
-		switch resp.Status {
-		case "SUCCESS":
-			return context_label2.TaskStatusSuccess, nil
-		case "FAIL":
+		if resp.Code != 200 {
 			return context_label2.TaskStatusFailed, nil
-		case "IN_PROGRESS":
+		}
+		switch strings.ToLower(resp.Data.Status) {
+		case "completed":
+			return context_label2.TaskStatusSuccess, nil
+		case "failed":
+			return context_label2.TaskStatusFailed, nil
+		case "in_progress", "created", "processing":
 			return context_label2.TaskStatusRunning, nil
 		}
-		return context_label2.TaskStatusFailed, nil
+		return context_label2.TaskStatusRunning, nil
 	})
 	return nil
 }
@@ -275,9 +278,4 @@ func (v *MusicTaskQuery) ResponseConvert(ctx eoscContext.EoContext) error {
 		return err
 	}
 	return bodySet(httpContext)
-}
-
-type TaskQueryResponse struct {
-	Model  string `json:"model"`
-	Status string `json:"status"`
 }

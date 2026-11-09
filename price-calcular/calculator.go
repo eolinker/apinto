@@ -223,9 +223,9 @@ func (c *Calculator) Calculate(ctx eocontext.EoContext, enableBalance bool, pric
 		}
 	}
 
-	if len(vars) < 1 {
-		return nil, errors.New("no context variables extracted")
-	}
+	//if len(vars) < 1 {
+	//	return nil, errors.New("no context variables extracted")
+	//}
 	oldVar := context_label.GetPriceVariables(ctx)
 	for k, v := range oldVar {
 		_, ok := vars[k]
