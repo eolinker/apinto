@@ -284,6 +284,12 @@ func NewOpenAIChat(provider string, apikey string, baseUrl string, modelType ai_
 	}
 	if strings.TrimSuffix(u.Path, "/") == "" {
 		c.path = "/v1beta" + orgPath
+	} else if strings.HasSuffix(u.Path, "/publishers/google") {
+		c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), "/models")
+	} else if strings.HasSuffix(u.Path, "/publishers") {
+		c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), "/google/models")
+	} else if strings.HasSuffix(u.Path, "/models") {
+		c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), "")
 	} else {
 		c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), orgPath)
 	}
@@ -1014,12 +1020,25 @@ func (o *OpenAIChat) RequestConvert(ctx eocontext.EoContext, extender map[string
 				}
 			}
 
-			content.Parts = append(content.Parts, GeminiPart{
+			part := GeminiPart{
 				FunctionResponse: &GeminiFunctionResponse{
 					Name:     funcName,
 					Response: responseObj,
 				},
-			})
+			}
+
+			// Gemini requires that all function responses for a multi-tool-call turn
+			// be included in the same user content turn (len(functionResponse) == len(functionCall)).
+			// If the previous content in geminiReq.Contents is a user turn ending with a FunctionResponse,
+			// merge this response into that turn instead of creating a new one.
+			if n := len(geminiReq.Contents); n > 0 && geminiReq.Contents[n-1].Role == "user" &&
+				len(geminiReq.Contents[n-1].Parts) > 0 &&
+				geminiReq.Contents[n-1].Parts[len(geminiReq.Contents[n-1].Parts)-1].FunctionResponse != nil {
+				geminiReq.Contents[n-1].Parts = append(geminiReq.Contents[n-1].Parts, part)
+				continue
+			}
+
+			content.Parts = append(content.Parts, part)
 		}
 
 		if len(content.Parts) > 0 {

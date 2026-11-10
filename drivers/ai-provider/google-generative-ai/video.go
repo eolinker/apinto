@@ -52,6 +52,10 @@ func NewVideoTaskCommit(provider string, apikey string, baseUrl string, modelTyp
 		c.path = "/v1beta1" + videoInteractionsPath
 	} else if strings.HasSuffix(trimmedPath, videoInteractionsPath) {
 		c.path = trimmedPath
+	} else if strings.HasSuffix(trimmedPath, "/publishers/google") {
+		c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(trimmedPath, "/publishers/google"), videoInteractionsPath)
+	} else if strings.HasSuffix(trimmedPath, "/publishers") {
+		c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(trimmedPath, "/publishers"), videoInteractionsPath)
 	} else {
 		c.path = fmt.Sprintf("%s%s", trimmedPath, videoInteractionsPath)
 	}

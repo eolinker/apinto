@@ -483,6 +483,14 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 				return
 			}
 			if len(streamBuffer) > 0 {
+				encoding := ctx.Response().Headers().Get("content-encoding")
+				if strings.Contains(encoding, "gzip") {
+					streamBuffer, err = encoder.ToUTF8(encoding, streamBuffer)
+					if err != nil {
+						log.Errorf("[dynamic-billing] failed to convert response body to UTF-8: %v", err)
+						return
+					}
+				}
 				line := strings.TrimSpace(string(streamBuffer))
 				if line != "" {
 					tmp, err := calc.CalculateFromChunk(ctx, enableBilling, []byte(line), priceData)
@@ -515,6 +523,11 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 				body = p
 			}
 			encoding := ctx.Response().Headers().Get("content-encoding")
+			if strings.Contains(encoding, "gzip") {
+				// 拼接到请求级流式缓冲区
+				streamBuffer = append(streamBuffer, body...)
+				return p, nil
+			}
 			if encoding != "utf-8" && encoding != "" {
 				body, err = encoder.ToUTF8(encoding, body)
 				if err != nil {

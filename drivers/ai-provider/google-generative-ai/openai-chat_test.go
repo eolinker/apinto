@@ -760,6 +760,145 @@ func TestResponseConvert(t *testing.T) {
 	}
 }
 
+func TestRequestConvert_MultiToolCallsMerging(t *testing.T) {
+	chat, err := NewOpenAIChat("google", "api-key-xyz", "https://api.generativeai.com", ai_convert.ModelTypeOpenAIChat, 5*time.Second)
+	if err != nil {
+		t.Fatalf("failed to create driver: %v", err)
+	}
+
+	// 模拟一次包含多个并发 tool_calls 的交互轮次
+	chatReq := openai.ChatCompletionRequest{
+		Model: "gemini-2.5-flash",
+		Messages: []openai.ChatCompletionMessage{
+			{
+				Role:    "user",
+				Content: "Check weather for Shanghai and Beijing.",
+			},
+			{
+				Role: "assistant",
+				ToolCalls: []openai.ToolCall{
+					{
+						ID:   "call_shanghai_123",
+						Type: openai.ToolTypeFunction,
+						Function: openai.FunctionCall{
+							Name:      "get_weather",
+							Arguments: `{"city":"Shanghai"}`,
+						},
+					},
+					{
+						ID:   "call_beijing_456",
+						Type: openai.ToolTypeFunction,
+						Function: openai.FunctionCall{
+							Name:      "get_weather",
+							Arguments: `{"city":"Beijing"}`,
+						},
+					},
+				},
+			},
+			{
+				Role:       "tool",
+				ToolCallID: "call_shanghai_123",
+				Content:    `{"temperature": 22, "condition": "Sunny"}`,
+			},
+			{
+				Role:       "tool",
+				ToolCallID: "call_beijing_456",
+				Content:    `{"temperature": 18, "condition": "Cloudy"}`,
+			},
+			{
+				Role:    "user",
+				Content: "Summarize the weather.",
+			},
+		},
+	}
+
+	reqBytes, _ := json.Marshal(chatReq)
+	mCtx := &mockHttpContext{
+		proxy: &mockRequest{
+			header: &mockHeader{},
+			body: &mockBody{
+				body: reqBytes,
+			},
+			uri: &mockURI{},
+		},
+		requestId: "req-multi-tool",
+	}
+
+	ai_convert.SetAIModel(mCtx, "gemini-2.5-flash")
+
+	extender := map[string]interface{}{}
+	err = chat.RequestConvert(mCtx, extender)
+	if err != nil {
+		t.Fatalf("RequestConvert failed: %v", err)
+	}
+
+	var geminiReq GeminiRequest
+	err = json.Unmarshal(mCtx.proxy.body.body, &geminiReq)
+	if err != nil {
+		t.Fatalf("failed to unmarshal converted proxy body: %v", err)
+	}
+
+	// 预期 Contents 结构：
+	// Contents[0]: user -> "Check weather for Shanghai and Beijing."
+	// Contents[1]: model -> 2 FunctionCalls
+	// Contents[2]: user -> 2 FunctionResponses (两个 tool 消息合并为 1 个 user turn)
+	// Contents[3]: user -> "Summarize the weather."
+	if len(geminiReq.Contents) != 4 {
+		t.Fatalf("expected 4 contents after merging tool responses, got %d", len(geminiReq.Contents))
+	}
+
+	// 校验 Contents[1] (model)
+	modelContent := geminiReq.Contents[1]
+	if modelContent.Role != "model" {
+		t.Errorf("expected role model for content 1, got %s", modelContent.Role)
+	}
+	if len(modelContent.Parts) != 2 {
+		t.Fatalf("expected 2 parts (function calls) in model content, got %d", len(modelContent.Parts))
+	}
+	if modelContent.Parts[0].FunctionCall == nil || modelContent.Parts[0].FunctionCall.Name != "get_weather" {
+		t.Errorf("unexpected function call in part 0: %+v", modelContent.Parts[0].FunctionCall)
+	}
+	if modelContent.Parts[1].FunctionCall == nil || modelContent.Parts[1].FunctionCall.Name != "get_weather" {
+		t.Errorf("unexpected function call in part 1: %+v", modelContent.Parts[1].FunctionCall)
+	}
+
+	// 校验 Contents[2] (merged tool responses)
+	toolContent := geminiReq.Contents[2]
+	if toolContent.Role != "user" {
+		t.Errorf("expected role user for tool responses content 2, got %s", toolContent.Role)
+	}
+	if len(toolContent.Parts) != 2 {
+		t.Fatalf("expected 2 merged function response parts, got %d", len(toolContent.Parts))
+	}
+	if toolContent.Parts[0].FunctionResponse == nil || toolContent.Parts[0].FunctionResponse.Name != "get_weather" {
+		t.Errorf("unexpected function response in part 0: %+v", toolContent.Parts[0].FunctionResponse)
+	}
+	if toolContent.Parts[1].FunctionResponse == nil || toolContent.Parts[1].FunctionResponse.Name != "get_weather" {
+		t.Errorf("unexpected function response in part 1: %+v", toolContent.Parts[1].FunctionResponse)
+	}
+
+	// 验证第一个响应解析出来的结果
+	resp0 := toolContent.Parts[0].FunctionResponse.Response
+	if temp, ok := resp0["temperature"].(float64); !ok || temp != 22 {
+		t.Errorf("expected temperature 22 in response 0, got %v", resp0["temperature"])
+	}
+
+	// 验证第二个响应解析出来的结果
+	resp1 := toolContent.Parts[1].FunctionResponse.Response
+	if temp, ok := resp1["temperature"].(float64); !ok || temp != 18 {
+		t.Errorf("expected temperature 18 in response 1, got %v", resp1["temperature"])
+	}
+
+	// 校验 Contents[3] (后续 user 消息)
+	subsequentUserContent := geminiReq.Contents[3]
+	if subsequentUserContent.Role != "user" {
+		t.Errorf("expected role user for content 3, got %s", subsequentUserContent.Role)
+	}
+	if len(subsequentUserContent.Parts) != 1 || subsequentUserContent.Parts[0].Text != "Summarize the weather." {
+		t.Errorf("unexpected part in content 3: %+v", subsequentUserContent.Parts)
+	}
+}
+
 func TestConvertErrorResponse(t *testing.T) {
 	chat, _ := NewOpenAIChat("google", "api-key", "", ai_convert.ModelTypeOpenAIChat, 5*time.Second)
 

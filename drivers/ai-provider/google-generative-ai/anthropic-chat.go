@@ -78,6 +78,12 @@ func NewAnthropicChat(provider string, apikey string, baseUrl string, modelType 
 	}
 	if strings.TrimSuffix(u.Path, "/") == "" {
 		c.path = "/v1beta" + orgPath
+	} else if strings.HasSuffix(u.Path, "/publishers/google") {
+		c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), "/models")
+	} else if strings.HasSuffix(u.Path, "/publishers") {
+		c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), "/google/models")
+	} else if strings.HasSuffix(u.Path, "/models") {
+		c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), "")
 	} else {
 		c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), orgPath)
 	}

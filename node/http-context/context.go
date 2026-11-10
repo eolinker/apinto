@@ -310,7 +310,21 @@ func (ctx *HttpContext) Context() context.Context {
 }
 
 func (ctx *HttpContext) AcceptTime() time.Time {
-	return ctx.fastHttpRequestCtx.Time()
+	now := time.Now()
+	t := ctx.fastHttpRequestCtx.Time()
+	if t.UnixMilli() > 0 {
+		return t
+	}
+
+	rt := ctx.Value("request_time")
+	if rt == nil {
+		return now
+	}
+	v, ok := rt.(time.Time)
+	if !ok {
+		return now
+	}
+	return v
 }
 
 func (ctx *HttpContext) Value(key interface{}) interface{} {
