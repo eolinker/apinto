@@ -520,6 +520,9 @@ func (m *mockRequest) AppendStreamBodyHandle(handler http_service.StreamFunc) {
 	m.streamHandlers = append(m.streamHandlers, handler)
 }
 
+func (m *mockRequest) AppendBodyFinish(fn http_service.BodyFinishFunc) {
+}
+
 type mockResponse struct {
 	http_service.IResponse
 	statusCode int
@@ -1502,5 +1505,242 @@ func TestRequestConvertAssistantMultiContentAndVideo(t *testing.T) {
 	}
 	if lastParts[2].FileData == nil || lastParts[2].FileData.MimeType != "video/mp4" {
 		t.Errorf("expected video/mp4 FileData in part 2, got %+v", lastParts[2].FileData)
+	}
+}
+
+func TestThoughtSignatureValidationAndCrossModelTurns(t *testing.T) {
+	// 1. 验证 isValidThoughtSignature 对伪造 UUID / Base64 UUID 的拦截
+	forgedBase64UUID := "ZTI0ODMwYTctNWNkNi00MmZlLTk5OGItZWU1MzllNzJiOWMz" // e24830a7-5cd6-42fe-998b-ee539e72b9c3
+	plainUUID := "e24830a7-5cd6-42fe-998b-ee539e72b9c3"
+	validGoogleSig := "AY89a1xK6bfL182jT6fI8W1m9y0w=="
+
+	if isValidThoughtSignature(forgedBase64UUID) {
+		t.Errorf("expected forged Base64 UUID signature to be rejected")
+	}
+	if isValidThoughtSignature(plainUUID) {
+		t.Errorf("expected plain UUID signature to be rejected")
+	}
+	if !isValidThoughtSignature(validGoogleSig) {
+		t.Errorf("expected valid Google signature to be accepted")
+	}
+
+	// 2. 预先在全局工具队列中缓存一条 read_file 的签名，模拟跨轮次缓存污染场景
+	mCtx := &mockHttpContext{
+		requestId: "req-cross-model-turns",
+		labels:    map[string]string{"consumer": "test-cross-model-consumer"},
+	}
+	cacheThoughtSignatureWithContext(mCtx, "read_file", map[string]interface{}{"path": "/other/file.go"}, validGoogleSig)
+
+	chat, err := NewOpenAIChat("google", "test-key", "", ai_convert.ModelTypeOpenAIChat, 5*time.Second)
+	if err != nil {
+		t.Fatalf("failed to create OpenAIChat: %v", err)
+	}
+
+	// 构造多轮对话：
+	// - 历史轮次 (Last user message 之前):
+	//   * assistant 调用 toolu_01HistClaude (Claude 历史调用，参数与缓存不同 -> 不应被模糊缓存污染，签名应为空 "")
+	//   * assistant 调用 call_hist_forged_ts_<Base64UUID> (伪造签名 -> 应被剥离，历史轮次无精确缓存时签名应为空 "")
+	// - 当前轮次 (Last user message 之后):
+	//   * Step 1: assistant 调用 call_curr_forged_ts_<Base64UUID> (空参数 "" -> args 序列化必须有 {}, 伪造签名被剥离后使用 skip_thought_signature_validator)
+	//   * Step 2: assistant 并行调用两个 Claude toolu_ 工具 (第一个 part 必须为 skip_thought_signature_validator，第二个并行 part 必须为空 "")
+	clientReq := openai.ChatCompletionRequest{
+		Model: "gemini-3-flash",
+		Messages: []openai.ChatCompletionMessage{
+			{
+				Role:    "user",
+				Content: "Previous turn question",
+			},
+			{
+				Role: "assistant",
+				ToolCalls: []openai.ToolCall{
+					{
+						ID:   "toolu_01HistClaude",
+						Type: openai.ToolTypeFunction,
+						Function: openai.FunctionCall{
+							Name:      "read_file",
+							Arguments: `{"path":"/hist/claude.go"}`,
+						},
+					},
+					{
+						ID:   "call_hist_forged_ts_" + forgedBase64UUID,
+						Type: openai.ToolTypeFunction,
+						Function: openai.FunctionCall{
+							Name:      "list_dir",
+							Arguments: `{"path":"/hist"}`,
+						},
+					},
+				},
+			},
+			{
+				Role:       "tool",
+				ToolCallID: "toolu_01HistClaude",
+				Content:    `{"content":"package main"}`,
+			},
+			{
+				Role:       "tool",
+				ToolCallID: "call_hist_forged_ts_" + forgedBase64UUID,
+				Content:    `{"files":["a.go"]}`,
+			},
+			{
+				Role:    "user",
+				Content: "Current turn question",
+			},
+			{
+				Role: "assistant",
+				ToolCalls: []openai.ToolCall{
+					{
+						ID:   "call_1794367270201202450_ts_" + forgedBase64UUID,
+						Type: openai.ToolTypeFunction,
+						Function: openai.FunctionCall{
+							Name:      "update_todo_list",
+							Arguments: `{}`,
+						},
+					},
+				},
+			},
+			{
+				Role:       "tool",
+				ToolCallID: "call_1794367270201202450_ts_" + forgedBase64UUID,
+				Content:    `{"status":"ok"}`,
+			},
+			{
+				Role: "assistant",
+				ToolCalls: []openai.ToolCall{
+					{
+						ID:   "toolu_01CurrClaude1",
+						Type: openai.ToolTypeFunction,
+						Function: openai.FunctionCall{
+							Name:      "read_file",
+							Arguments: `{"path":"/curr/file1.go"}`,
+						},
+					},
+					{
+						ID:   "toolu_01CurrClaude2",
+						Type: openai.ToolTypeFunction,
+						Function: openai.FunctionCall{
+							Name:      "read_file",
+							Arguments: `{"path":"/curr/file2.go"}`,
+						},
+					},
+				},
+			},
+			{
+				Role:       "tool",
+				ToolCallID: "toolu_01CurrClaude1",
+				Content:    `{"content":"file1"}`,
+			},
+			{
+				Role:       "tool",
+				ToolCallID: "toolu_01CurrClaude2",
+				Content:    `{"content":"file2"}`,
+			},
+		},
+	}
+
+	reqBytes, _ := json.Marshal(clientReq)
+	mCtx.proxy = &mockRequest{
+		header: &mockHeader{},
+		body: &mockBody{
+			body: reqBytes,
+		},
+		uri: &mockURI{},
+	}
+	ai_convert.SetAIModel(mCtx, "gemini-3-flash")
+
+	if err := chat.RequestConvert(mCtx, map[string]interface{}{}); err != nil {
+		t.Fatalf("RequestConvert failed: %v", err)
+	}
+
+	var geminiReq GeminiRequest
+	if err := json.Unmarshal(mCtx.proxy.body.body, &geminiReq); err != nil {
+		t.Fatalf("failed to unmarshal GeminiRequest: %v", err)
+	}
+
+	// Contents[1] 是历史轮次的 model 消息
+	histModel := geminiReq.Contents[1]
+	if len(histModel.Parts) != 2 {
+		t.Fatalf("expected 2 parts in historical model message, got %d", len(histModel.Parts))
+	}
+	if histModel.Parts[0].ThoughtSignature != "" {
+		t.Errorf("expected empty thoughtSignature for historical toolu_ call, got %q", histModel.Parts[0].ThoughtSignature)
+	}
+	if histModel.Parts[1].ThoughtSignature != "" {
+		t.Errorf("expected forged Base64 UUID signature in historical turn to be stripped to empty, got %q", histModel.Parts[1].ThoughtSignature)
+	}
+
+	// Contents[4] 是当前轮次 Step 1 (被剥离伪造签名的调用)
+	currStep1 := geminiReq.Contents[4]
+	if len(currStep1.Parts) != 1 {
+		t.Fatalf("expected 1 part in current turn step 1, got %d", len(currStep1.Parts))
+	}
+	if currStep1.Parts[0].ThoughtSignature != "skip_thought_signature_validator" {
+		t.Errorf("expected 'skip_thought_signature_validator' on current turn step 1 after forged signature stripped, got %q", currStep1.Parts[0].ThoughtSignature)
+	}
+	if currStep1.Parts[0].FunctionCall == nil || currStep1.Parts[0].FunctionCall.Args == nil {
+		t.Errorf("expected non-nil FunctionCall.Args map for empty object arguments")
+	}
+
+	// Contents[6] 是当前轮次 Step 2 (并行两个 toolu_ 调用)
+	currStep2 := geminiReq.Contents[6]
+	if len(currStep2.Parts) != 2 {
+		t.Fatalf("expected 2 parts in current turn step 2, got %d", len(currStep2.Parts))
+	}
+	if currStep2.Parts[0].ThoughtSignature != "skip_thought_signature_validator" {
+		t.Errorf("expected 'skip_thought_signature_validator' on first parallel functionCall in current turn, got %q", currStep2.Parts[0].ThoughtSignature)
+	}
+	if currStep2.Parts[1].ThoughtSignature != "" {
+		t.Errorf("expected empty thoughtSignature on second parallel functionCall in current turn, got %q", currStep2.Parts[1].ThoughtSignature)
+	}
+}
+
+func TestConvertLogFile0379f134(t *testing.T) {
+	rawLog, err := os.ReadFile("0379f134-a763-432a-92fb-a639d2ecf217.log")
+	if err != nil {
+		t.Skipf("log file not found: %v", err)
+	}
+
+	var logEntry struct {
+		RequestBody string `json:"request_body"`
+	}
+	if err := json.Unmarshal(rawLog, &logEntry); err != nil {
+		t.Fatalf("failed to unmarshal log file: %v", err)
+	}
+
+	chat, err := NewOpenAIChat("google", "test-key", "", ai_convert.ModelTypeOpenAIChat, 5*time.Second)
+	if err != nil {
+		t.Fatalf("failed to create OpenAIChat: %v", err)
+	}
+
+	mCtx := &mockHttpContext{
+		proxy: &mockRequest{
+			header: &mockHeader{},
+			body: &mockBody{
+				body: []byte(logEntry.RequestBody),
+			},
+			uri: &mockURI{},
+		},
+		requestId: "req-log-0379f134",
+	}
+	ai_convert.SetAIModel(mCtx, "gemini-3-flash")
+
+	if err := chat.RequestConvert(mCtx, map[string]interface{}{}); err != nil {
+		t.Fatalf("RequestConvert failed on log request_body: %v", err)
+	}
+
+	var geminiReq GeminiRequest
+	if err := json.Unmarshal(mCtx.proxy.body.body, &geminiReq); err != nil {
+		t.Fatalf("failed to unmarshal converted GeminiRequest: %v", err)
+	}
+
+	forgedSig := "ZTI0ODMwYTctNWNkNi00MmZlLTk5OGItZWU1MzllNzJiOWMz"
+	for cIdx, content := range geminiReq.Contents {
+		for pIdx, part := range content.Parts {
+			if part.ThoughtSignature == forgedSig {
+				t.Fatalf("found forged UUID Base64 signature at content[%d].parts[%d]", cIdx, pIdx)
+			}
+			if part.FunctionCall != nil && part.FunctionCall.Args == nil {
+				t.Fatalf("found nil FunctionCall.Args at content[%d].parts[%d] (%s)", cIdx, pIdx, part.FunctionCall.Name)
+			}
+		}
 	}
 }
