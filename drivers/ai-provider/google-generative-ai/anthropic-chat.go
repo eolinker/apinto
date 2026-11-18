@@ -279,12 +279,18 @@ func convertAnthropicToGeminiRequest(req *AnthropicMessageRequest) *GeminiReques
 						}
 					}
 				case "tool_use":
+					if block.Input == nil {
+						block.Input = map[string]interface{}{}
+					}
 					ts := ""
 					if strings.Contains(block.ID, "_ts_") {
 						parts := strings.SplitN(block.ID, "_ts_", 2)
 						if len(parts) == 2 {
 							ts = parts[1]
 						}
+					}
+					if !isValidThoughtSignature(ts) {
+						ts = ""
 					}
 					if ts == "" {
 						ts = lookupCachedThoughtSignature(block.Name, block.Input)

@@ -3,6 +3,7 @@ package google
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -143,13 +144,57 @@ func writeCanonical(b *strings.Builder, v interface{}) {
 	}
 }
 
+// isUUIDString checks whether s matches the standard 36-char UUID format (8-4-4-4-12 hex).
+func isUUIDString(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isValidThoughtSignature validates a candidate thoughtSignature string and rejects
+// forged signatures (such as plain UUIDs or Base64-encoded UUIDs injected by
+// third-party relays into _ts_) that cause Google Gemini API to return 400 INVALID_ARGUMENT.
+func isValidThoughtSignature(sig string) bool {
+	sig = strings.TrimSpace(sig)
+	if sig == "" {
+		return false
+	}
+	if isUUIDString(sig) {
+		return false
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(sig); err == nil {
+		if isUUIDString(string(decoded)) {
+			return false
+		}
+	} else if decoded, err := base64.RawStdEncoding.DecodeString(sig); err == nil {
+		if isUUIDString(string(decoded)) {
+			return false
+		}
+	}
+	return true
+}
+
 // cacheThoughtSignature stores a signature for a function call.
 func cacheThoughtSignature(name string, args map[string]interface{}, signature string) {
 	cacheThoughtSignatureWithContext(nil, name, args, signature)
 }
 
 func cacheThoughtSignatureWithContext(ctx http_service.IHttpContext, name string, args map[string]interface{}, signature string) {
-	if signature == "" || thoughtSignatureCache == nil {
+	if !isValidThoughtSignature(signature) || thoughtSignatureCache == nil {
 		return
 	}
 	// 1. 严格参数 JSON Hash 缓存
@@ -180,6 +225,20 @@ func cacheThoughtSignatureWithContext(ctx http_service.IHttpContext, name string
 		}
 		sigFallbackMu.Unlock()
 	}
+}
+
+// lookupExactCachedThoughtSignature retrieves a cached signature only when the
+// function name and canonical JSON arguments match exactly.
+func lookupExactCachedThoughtSignature(name string, args map[string]interface{}) string {
+	if thoughtSignatureCache == nil {
+		return ""
+	}
+	if v, ok := thoughtSignatureCache.Get(thoughtSignatureKey(name, args)); ok {
+		if s, ok := v.(string); ok && isValidThoughtSignature(s) {
+			return s
+		}
+	}
+	return ""
 }
 
 // lookupCachedThoughtSignature retrieves a cached signature for a function call.
@@ -349,7 +408,7 @@ type GeminiFileData struct {
 
 type GeminiFunctionCall struct {
 	Name string                 `json:"name"`
-	Args map[string]interface{} `json:"args,omitempty"`
+	Args map[string]interface{} `json:"args"`
 }
 
 type GeminiFunctionResponse struct {
@@ -880,6 +939,18 @@ func (o *OpenAIChat) RequestConvert(ctx eocontext.EoContext, extender map[string
 	geminiReq := &GeminiRequest{}
 
 	// 1. Convert messages
+	// Identify the start of the current turn (the last standard user message).
+	// Google Gemini enforces thoughtSignature validation on the first functionCall part
+	// of each step in the current turn, while previous turns do not require thoughtSignature
+	// if omitted (and will fail with 400 INVALID_ARGUMENT if given a mismatched/forged signature).
+	lastUserMsgIdx := -1
+	for i := len(chatRequest.Config.Messages) - 1; i >= 0; i-- {
+		if chatRequest.Config.Messages[i].Role == "user" {
+			lastUserMsgIdx = i
+			break
+		}
+	}
+
 	var systemParts []GeminiPart
 	for msgIdx, msg := range chatRequest.Config.Messages {
 		if msg.Role == "system" || msg.Role == "developer" {
@@ -932,30 +1003,45 @@ func (o *OpenAIChat) RequestConvert(ctx eocontext.EoContext, extender map[string
 			} else if msg.Content != "" {
 				content.Parts = append(content.Parts, GeminiPart{Text: msg.Content})
 			}
-			var lastValidSig string
+			inCurrentTurn := msgIdx > lastUserMsgIdx
 			for tcIdx, toolCall := range msg.ToolCalls {
 				var args map[string]interface{}
 				if toolCall.Function.Arguments != "" {
 					_ = json.Unmarshal([]byte(toolCall.Function.Arguments), &args)
 				}
+				if args == nil {
+					args = map[string]interface{}{}
+				}
 				// Prefer the signature carried via extra_content (survives ID rewrites);
 				// fall back to the signature encoded in the tool_call ID; finally fall
 				// back to the gateway-side cache keyed by function name + args, for
 				// clients that drop the signature entirely.
-				ts := lookupExtraSignature(extraSignatures, msgIdx, tcIdx)
-				if ts == "" && strings.Contains(toolCall.ID, "_ts_") {
+				rawTS := lookupExtraSignature(extraSignatures, msgIdx, tcIdx)
+				if rawTS == "" && strings.Contains(toolCall.ID, "_ts_") {
 					parts := strings.SplitN(toolCall.ID, "_ts_", 2)
 					if len(parts) == 2 {
-						ts = parts[1]
+						rawTS = parts[1]
 					}
 				}
-				if ts == "" {
-					ts = lookupCachedThoughtSignatureWithContext(httpContext, toolCall.Function.Name, args)
+				hadForgedSig := rawTS != "" && !isValidThoughtSignature(rawTS)
+				ts := ""
+				if !hadForgedSig {
+					ts = rawTS
 				}
-				if ts != "" {
-					lastValidSig = ts
-				} else if lastValidSig != "" {
-					ts = lastValidSig
+				isForeignToolID := strings.HasPrefix(toolCall.ID, "toolu_")
+				if ts == "" && !hadForgedSig && !isForeignToolID {
+					if inCurrentTurn && tcIdx == 0 {
+						ts = lookupCachedThoughtSignatureWithContext(httpContext, toolCall.Function.Name, args)
+					} else {
+						ts = lookupExactCachedThoughtSignature(toolCall.Function.Name, args)
+					}
+				}
+				// In the current turn, Gemini requires the first functionCall part of each
+				// step to carry a thoughtSignature. When migrating history from another model
+				// (e.g., Anthropic toolu_ IDs) or when a forged signature was stripped and no
+				// cached signature exists, use Google's documented bypass token.
+				if ts == "" && inCurrentTurn && tcIdx == 0 {
+					ts = "skip_thought_signature_validator"
 				}
 				content.Parts = append(content.Parts, GeminiPart{
 					FunctionCall: &GeminiFunctionCall{
