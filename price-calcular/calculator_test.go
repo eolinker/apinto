@@ -296,3 +296,99 @@ func TestCalculator_GeminiUsageBilling(t *testing.T) {
 		t.Errorf("sale_num_expr got %q, want %q", gotSaleNumExpr, wantSaleNumExpr)
 	}
 }
+
+func TestCalculator_PromptCacheTokensAndWrites(t *testing.T) {
+	variables := Variables{
+		"input_token": {
+			Source: "response_body",
+			Path:   "usage.prompt_tokens",
+			Type:   "integer",
+		},
+		"output_token": {
+			Source: "response_body",
+			Path:   "usage.completion_tokens",
+			Type:   "integer",
+		},
+		"cache_token": {
+			Source: "response_body",
+			Path:   "usage.prompt_tokens_details.cached_tokens",
+			Type:   "integer",
+		},
+		"cache_writes": {
+			Source: "response_body",
+			Path:   "usage.cache_creation_input_tokens",
+			Type:   "integer",
+		},
+	}
+
+	rules := []*Rule{
+		{
+			ID:             "cache_rule",
+			Name:           "Prompt Cache 计费规则",
+			CostExpression: "(input_token * #cost.input_token + cache_token * #cost.cache_token + cache_writes * #cost.cache_writes + output_token * #cost.output_token) / 1000000",
+			SaleExpression: "(input_token * #sale.input_token + cache_token * #sale.cache_token + cache_writes * #sale.cache_writes + output_token * #sale.output_token) / 1000000",
+		},
+	}
+
+	calc, err := NewCalculator("cache_calc", "USD", variables, rules)
+	if err != nil {
+		t.Fatalf("NewCalculator failed: %v", err)
+	}
+
+	rawResp := []byte(`{
+  "usage": {
+    "prompt_tokens": 1000,
+    "completion_tokens": 500,
+    "prompt_tokens_details": {
+      "cached_tokens": 800
+    },
+    "cache_creation_input_tokens": 200
+  }
+}`)
+
+	ctx := newMockContext(rawResp)
+	pricingData := &PricingData{
+		Strategy: map[string]*PricePlan{
+			"cache_rule": {
+				Cost: map[string]float64{
+					"input_token":  2.5,
+					"cache_token":  1.25,
+					"cache_writes": 3.75,
+					"output_token": 10.0,
+				},
+				Sale: map[string]float64{
+					"input_token":  5.0,
+					"cache_token":  2.5,
+					"cache_writes": 7.5,
+					"output_token": 20.0,
+				},
+			},
+		},
+	}
+
+	res, err := calc.Calculate(ctx, true, pricingData)
+	if err != nil {
+		t.Fatalf("calc.Calculate failed: %v", err)
+	}
+
+	// Cost: (1000*2.5 + 800*1.25 + 200*3.75 + 500*10.0) / 1000000 = (2500 + 1000 + 750 + 5000) / 1000000 = 9250 / 1000000 = 0.00925
+	expectedCost := 0.00925
+	// Sale: (1000*5.0 + 800*2.5 + 200*7.5 + 500*20.0) / 1000000 = (5000 + 2000 + 1500 + 10000) / 1000000 = 18500 / 1000000 = 0.0185
+	expectedSale := 0.0185
+
+	if res.Cost != expectedCost {
+		t.Errorf("Cost got %f, want %f", res.Cost, expectedCost)
+	}
+	if res.Sale != expectedSale {
+		t.Errorf("Sale got %f, want %f", res.Sale, expectedSale)
+	}
+
+	// 验证 context label 中是否同步了 cache_token 与 cache_writes
+	if got := context_label.GetCacheToken(ctx); got != "800" {
+		t.Errorf("context cache_token got %s, want 800", got)
+	}
+	if got := context_label.GetCacheWrites(ctx); got != "200" {
+		t.Errorf("context cache_writes got %s, want 200", got)
+	}
+}
+

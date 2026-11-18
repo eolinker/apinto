@@ -384,10 +384,29 @@ func (c *Calculator) generateParams(ctx eocontext.EoContext, vars map[string]int
 		return nil, fmt.Errorf("neither price plan for rule '%s' nor base pricing plan is configured in strategy", matchedRule.id)
 	}
 	// 3. 构建公式运行所需的上下文变量 map (合并自定义提取变量与绑定的动态价格变量)
-	params := make(map[string]interface{}, len(vars)+len(plan.Cost)+len(plan.Sale)+len(plan.Official)+len(plan.Marked))
+	params := make(map[string]interface{}, len(vars)+len(plan.Cost)+len(plan.Sale)+len(plan.Official)+len(plan.Marked)+2)
 
 	for k, v := range vars {
 		params[k] = v
+		if k == context_label.LabelCacheToken {
+			context_label.SetCacheToken(ctx, fmt.Sprintf("%v", v))
+		} else if k == context_label.LabelCacheWrites {
+			context_label.SetCacheWrites(ctx, fmt.Sprintf("%v", v))
+		}
+	}
+	if _, ok := vars[context_label.LabelCacheToken]; !ok {
+		if ct := context_label.GetCacheToken(ctx); ct != "" {
+			if f, err := strconv.ParseFloat(ct, 64); err == nil {
+				params[context_label.LabelCacheToken] = f
+			}
+		}
+	}
+	if _, ok := vars[context_label.LabelCacheWrites]; !ok {
+		if cw := context_label.GetCacheWrites(ctx); cw != "" {
+			if f, err := strconv.ParseFloat(cw, 64); err == nil {
+				params[context_label.LabelCacheWrites] = f
+			}
+		}
 	}
 	for k, v := range plan.Cost {
 		params["cost_"+k] = v
@@ -476,9 +495,28 @@ func (c *Calculator) CalculateByRule(ctx eocontext.EoContext, pricingData *Prici
 	}
 
 	// 3. 构建公式运行所需的上下文变量 map
-	params := make(map[string]interface{}, len(vars)+len(plan.Cost)+len(plan.Sale)+len(plan.Official)+len(plan.Marked))
+	params := make(map[string]interface{}, len(vars)+len(plan.Cost)+len(plan.Sale)+len(plan.Official)+len(plan.Marked)+2)
 	for k, v := range vars {
 		params[k] = v
+		if k == context_label.LabelCacheToken {
+			context_label.SetCacheToken(ctx, fmt.Sprintf("%v", v))
+		} else if k == context_label.LabelCacheWrites {
+			context_label.SetCacheWrites(ctx, fmt.Sprintf("%v", v))
+		}
+	}
+	if _, ok := vars[context_label.LabelCacheToken]; !ok {
+		if ct := context_label.GetCacheToken(ctx); ct != "" {
+			if f, err := strconv.ParseFloat(ct, 64); err == nil {
+				params[context_label.LabelCacheToken] = f
+			}
+		}
+	}
+	if _, ok := vars[context_label.LabelCacheWrites]; !ok {
+		if cw := context_label.GetCacheWrites(ctx); cw != "" {
+			if f, err := strconv.ParseFloat(cw, 64); err == nil {
+				params[context_label.LabelCacheWrites] = f
+			}
+		}
 	}
 	for k, v := range plan.Cost {
 		params["cost_"+k] = v

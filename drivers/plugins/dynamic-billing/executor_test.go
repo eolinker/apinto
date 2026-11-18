@@ -2374,3 +2374,108 @@ func TestEndToEnd_RetryFailover_ReEntry_RefundFirstAttemptPreDeduct(t *testing.T
 		t.Fatalf("final balance after retry failover = %d (=%.6f元), want %d (78元)", got, float64(got)/1e6, want)
 	}
 }
+
+// TestApplyCostFloorAndRecord 测试成本保底防穿透算法
+func TestApplyCostFloorAndRecord(t *testing.T) {
+	t.Run("NormalDiscountAboveCost", func(t *testing.T) {
+		ctx := newMockHttpContext(map[string]string{}, &mockResponse{})
+		context_label.SetDiscount(ctx, "0.8") // 8折
+
+		saleAmount := 10.0
+		costAmount := 5.0
+		// 折后销售价 10.0 * 0.8 = 8.0 > 成本价 5.0
+		actual := applyCostFloorAndRecord(ctx, saleAmount, costAmount)
+		if actual != 8.0 {
+			t.Errorf("actual deduct got %f, want 8.0", actual)
+		}
+		if context_label.GetCostFloorApplied(ctx) != false {
+			t.Errorf("cost_floor_applied got true, want false")
+		}
+		if context_label.GetActualDeduct(ctx) != "8.000000" {
+			t.Errorf("actual_deduct label got %s, want 8.000000", context_label.GetActualDeduct(ctx))
+		}
+		if context_label.GetAmountSale(ctx) != "8.000000" {
+			t.Errorf("sale_amount label got %s, want 8.000000", context_label.GetAmountSale(ctx))
+		}
+	})
+
+	t.Run("CostFloorTriggeredBelowCost", func(t *testing.T) {
+		ctx := newMockHttpContext(map[string]string{}, &mockResponse{})
+		context_label.SetDiscount(ctx, "0.4") // 4折
+
+		saleAmount := 10.0
+		costAmount := 6.0
+		// 折后销售价 10.0 * 0.4 = 4.0 < 成本价 6.0，触发保底
+		actual := applyCostFloorAndRecord(ctx, saleAmount, costAmount)
+		if actual != 6.0 {
+			t.Errorf("actual deduct got %f, want 6.0", actual)
+		}
+		if context_label.GetCostFloorApplied(ctx) != true {
+			t.Errorf("cost_floor_applied got false, want true")
+		}
+		if context_label.GetActualDeduct(ctx) != "6.000000" {
+			t.Errorf("actual_deduct label got %s, want 6.000000", context_label.GetActualDeduct(ctx))
+		}
+		if context_label.GetAmountSale(ctx) != "6.000000" {
+			t.Errorf("sale_amount label got %s, want 6.000000", context_label.GetAmountSale(ctx))
+		}
+	})
+
+	t.Run("DefaultDiscountWhenUnset", func(t *testing.T) {
+		ctx := newMockHttpContext(map[string]string{}, &mockResponse{})
+		// 未设置 discount，默认 1.0
+
+		saleAmount := 12.0
+		costAmount := 4.0
+		actual := applyCostFloorAndRecord(ctx, saleAmount, costAmount)
+		if actual != 12.0 {
+			t.Errorf("actual deduct got %f, want 12.0", actual)
+		}
+		if context_label.GetCostFloorApplied(ctx) != false {
+			t.Errorf("cost_floor_applied got true, want false")
+		}
+	})
+}
+
+// TestDynamicBilling_CustomerVarAndRecommender 测试租户配置及推荐人解析
+func TestDynamicBilling_CustomerVarAndRecommender(t *testing.T) {
+	plugin, cache, ctx := newBillingTestEnv(t, 100.0)
+	plugin.recommenderKeyGenerator = context_label.NewKeyGenerator("{{product}:recommended}:{tenant}:{balance_target}")
+
+	ctx.SetLabel("product", "demo_prod")
+	ctx.SetLabel("tenant", "tenant_001")
+	ctx.SetLabel("balance_target", "sub_user_123")
+
+	settingKey := plugin.settingKeyGenerator.Key(ctx)
+	oldCV := customerVar
+	customerVar = &mockCustomerVar{
+		vars: map[string]map[string]string{
+			settingKey: {
+				"enable_billing":      "1",
+				"enable_agent_rebate": "true",
+				"discount":            "0.85",
+			},
+		},
+	}
+	t.Cleanup(func() { customerVar = oldCV })
+
+	// 设置推荐人在 Redis 中
+	recKey := "{demo_prod:recommended}:tenant_001:sub_user_123"
+	cache.Set(context.Background(), recKey, []byte("super_agent_999"), 0)
+
+	if err := plugin.DoHttpFilter(ctx, &mockChain{}); err != nil {
+		t.Fatalf("DoHttpFilter failed: %v", err)
+	}
+
+	// 验证上下文标签
+	if !context_label.GetEnableAgentRebate(ctx) {
+		t.Errorf("enable_agent_rebate got false, want true")
+	}
+	if context_label.GetDiscount(ctx) != "0.85" {
+		t.Errorf("discount got %s, want 0.85", context_label.GetDiscount(ctx))
+	}
+	if rec := context_label.GetRecommender(ctx); rec != "super_agent_999" {
+		t.Errorf("recommender got %s, want super_agent_999", rec)
+	}
+}
+

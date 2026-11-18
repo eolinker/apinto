@@ -59,6 +59,28 @@ func resetBillingLabelsOnRecovery(ctx http_context.IHttpContext) {
 	context_label.SetAmountMarked(ctx, "0")
 	context_label.SetCreditApplied(ctx, "0")
 	context_label.SetBalanceApplied(ctx, "0")
+	context_label.SetActualDeduct(ctx, "0")
+	context_label.SetCostFloorApplied(ctx, false)
+}
+
+func applyCostFloorAndRecord(ctx eocontext.EoContext, saleAmount, costAmount float64) float64 {
+	discount := 1.0
+	if dStr := context_label.GetDiscount(ctx); dStr != "" {
+		if d, pErr := strconv.ParseFloat(dStr, 64); pErr == nil && d > 0 {
+			discount = d
+		}
+	}
+	discountedSale := saleAmount * discount
+	actualDeduct := discountedSale
+	costFloorApplied := false
+	if discountedSale < costAmount {
+		actualDeduct = costAmount
+		costFloorApplied = true
+	}
+	context_label.SetAmountSale(ctx, fmt.Sprintf("%f", actualDeduct))
+	context_label.SetActualDeduct(ctx, fmt.Sprintf("%f", actualDeduct))
+	context_label.SetCostFloorApplied(ctx, costFloorApplied)
+	return actualDeduct
 }
 
 type executor struct {
@@ -71,6 +93,7 @@ type executor struct {
 	concurrencyKeyGenerator       context_label.IKeyGenerator
 	balanceKeyGenerator           context_label.IKeyGenerator
 	creditKeyGenerator            context_label.IKeyGenerator
+	recommenderKeyGenerator       context_label.IKeyGenerator
 	priceKeyGenerator             context_label.IKeyGenerator
 	bindResourceGroupKeyGenerator context_label.IKeyGenerator
 }
@@ -109,6 +132,7 @@ func (e *executor) reset(cfg *Config, wks map[eosc.RequireId]eosc.IWorker) error
 	e.settingKeyGenerator = context_label.NewKeyGenerator(cfg.SettingKey)
 	e.balanceKeyGenerator = context_label.NewKeyGenerator(cfg.BalanceKey)
 	e.creditKeyGenerator = context_label.NewKeyGenerator(cfg.CreditKey)
+	e.recommenderKeyGenerator = context_label.NewKeyGenerator(cfg.RecommenderKey)
 	e.priceKeyGenerator = context_label.NewKeyGenerator(cfg.PriceKey)
 	e.taskKeyGenerator = context_label.NewKeyGenerator(cfg.TaskKey)
 	e.concurrencyKeyGenerator = context_label.NewKeyGenerator(cfg.ConcurrencyKey)
@@ -296,11 +320,36 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 
 	settingKey := e.settingKeyGenerator.Key(ctx)
 	enableBilling := false
+	enableAgentRebate := false
+	discountStr := "1.0"
 	if customerVar != nil {
-		val, has := customerVar.Get(settingKey, "enable_billing")
-		if has {
-			enableBilling = val == "1"
+		if val, has := customerVar.Get(settingKey, "enable_billing"); has {
+			enableBilling = (val == "1" || strings.ToLower(val) == "true")
 		}
+		if val, has := customerVar.Get(settingKey, "enable_agent_rebate"); has {
+			enableAgentRebate = (val == "1" || strings.ToLower(val) == "true")
+		}
+		if val, has := customerVar.Get(settingKey, "discount"); has && val != "" {
+			discountStr = val
+		}
+	}
+	context_label.SetEnableAgentRebate(ctx, enableAgentRebate)
+	context_label.SetDiscount(ctx, discountStr)
+
+	// 分销开启时查询推荐人 (带 50ms 超时保护)
+	if enableAgentRebate && cache != nil {
+		recKey := e.recommenderKeyGenerator.Key(ctx)
+		recCtx, cancel := context.WithTimeout(ctx.Context(), 50*time.Millisecond)
+		recVal, recErr := cache.Get(recCtx, recKey).Result()
+		cancel()
+		if recErr == nil && recVal != "" {
+			context_label.SetRecommender(ctx, recVal)
+			context_label.SetEnableExtraDiscount(ctx, true)
+		} else {
+			context_label.SetEnableExtraDiscount(ctx, false)
+		}
+	} else {
+		context_label.SetEnableExtraDiscount(ctx, false)
 	}
 	// ==========================================
 	// 10. 组装资源定价价格 Key (优先使用固化的 PricingData，若无则从 Redis 动态读取)
@@ -470,7 +519,8 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 			if res.Marked > 0 {
 				context_label.SetAmountMarked(ctx, fmt.Sprintf("%f", res.Marked))
 			}
-			settleCurrentAttempt(res.Sale)
+			actualDeduct := applyCostFloorAndRecord(ctx, res.Sale, res.Cost)
+			settleCurrentAttempt(actualDeduct)
 		})
 	} else if billingMode == context_label.BillingModeImmediate && ctx.GetLabel("resource_type") == "ai" {
 		var res *price_calcular.CalculateResult
@@ -507,7 +557,8 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 				if res.Marked > 0 {
 					context_label.SetAmountMarked(ctx, fmt.Sprintf("%f", res.Marked))
 				}
-				settleCurrentAttempt(res.Sale)
+				actualDeduct := applyCostFloorAndRecord(ctx, res.Sale, res.Cost)
+				settleCurrentAttempt(actualDeduct)
 			} else {
 				// 流式请求未拿到有效 usage 或中途断开：全额退回 Redis 预扣款并重置计费标签
 				log.Warnf("[dynamic-billing] stream finished without valid usage for user %s on ai resource %s, triggering full pre-deduct recovery", app, resourceID)
@@ -746,8 +797,9 @@ func (e *executor) immediateSettle(ctx http_context.IHttpContext, calc price_cal
 		context_label.SetAmountMarked(ctx, fmt.Sprintf("%f", res.Marked))
 	}
 
+	actualDeduct := applyCostFloorAndRecord(ctx, res.Sale, res.Cost)
 	if enableBilling && cache != nil {
-		settlePreDeductTwoPhase(ctx, cache, creditKey, balanceKey, preDeductKey, candidateCreditIDs, res.Sale, app)
+		settlePreDeductTwoPhase(ctx, cache, creditKey, balanceKey, preDeductKey, candidateCreditIDs, actualDeduct, app)
 	}
 	return nil
 }
@@ -797,9 +849,10 @@ func (e *executor) settleBilling(ctx http_context.IHttpContext, calc price_calcu
 			if res.Marked > 0 {
 				context_label.SetAmountMarked(ctx, fmt.Sprintf("%f", res.Marked))
 			}
+			actualDeduct := applyCostFloorAndRecord(ctx, res.Sale, res.Cost)
 			if enableBilling && cache != nil {
 				// 任务执行成功：以预扣快照做多退少补两阶段跨账本结算
-				settlePreDeductTwoPhase(ctx, cache, creditKey, balanceKey, snapshotKey, candidateCreditIDs, res.Sale, app)
+				settlePreDeductTwoPhase(ctx, cache, creditKey, balanceKey, snapshotKey, candidateCreditIDs, actualDeduct, app)
 			}
 		case context_label.TaskStatusFailed:
 			isCharged = true

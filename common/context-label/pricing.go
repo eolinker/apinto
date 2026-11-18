@@ -2,6 +2,7 @@ package context_label
 
 import (
 	"fmt"
+	"strconv"
 
 	"github.com/eolinker/eosc/eocontext"
 )
@@ -38,6 +39,16 @@ const (
 	LabelPriceRelyVersion    = "price_rely"
 	LabelCalculatorID        = "calculator_id"
 	LabelMaxSaleRule         = "max_sale_rule"
+
+	// 计费与分销增强上下文标签
+	LabelCacheToken          = "cache_token"
+	LabelCacheWrites         = "cache_writes"
+	LabelRecommender         = "recommender"
+	LabelEnableExtraDiscount = "enable_extra_discount"
+	LabelEnableAgentRebate   = "enable_agent_rebate"
+	LabelActualDeduct        = "actual_deduct"
+	LabelCostFloorApplied    = "cost_floor_applied"
+	LabelDiscount            = "discount"
 
 	// 抵扣类型枚举值（用于写入 LabelDeductType）
 	DeductTypeCredit   = "credit"   // 全额代金券抵扣
@@ -319,3 +330,71 @@ func FormatDeductType(dType int) string {
 func GetDeductType(ctx eocontext.EoContext) string {
 	return ctx.GetLabel(LabelDeductType)
 }
+
+func SetCacheToken(ctx eocontext.EoContext, value string) {
+	ctx.SetLabel(LabelCacheToken, value)
+}
+
+func GetCacheToken(ctx eocontext.EoContext) string {
+	return ctx.GetLabel(LabelCacheToken)
+}
+
+func SetCacheWrites(ctx eocontext.EoContext, value string) {
+	ctx.SetLabel(LabelCacheWrites, value)
+}
+
+func GetCacheWrites(ctx eocontext.EoContext) string {
+	return ctx.GetLabel(LabelCacheWrites)
+}
+
+func SetRecommender(ctx eocontext.EoContext, value string) {
+	ctx.SetLabel(LabelRecommender, value)
+}
+
+func GetRecommender(ctx eocontext.EoContext) string {
+	return ctx.GetLabel(LabelRecommender)
+}
+
+func SetEnableExtraDiscount(ctx eocontext.EoContext, value bool) {
+	ctx.SetLabel(LabelEnableExtraDiscount, strconv.FormatBool(value))
+}
+
+func GetEnableExtraDiscount(ctx eocontext.EoContext) bool {
+	v, _ := strconv.ParseBool(ctx.GetLabel(LabelEnableExtraDiscount))
+	return v
+}
+
+func SetEnableAgentRebate(ctx eocontext.EoContext, value bool) {
+	ctx.SetLabel(LabelEnableAgentRebate, strconv.FormatBool(value))
+}
+
+func GetEnableAgentRebate(ctx eocontext.EoContext) bool {
+	v, _ := strconv.ParseBool(ctx.GetLabel(LabelEnableAgentRebate))
+	return v
+}
+
+func SetActualDeduct(ctx eocontext.EoContext, value string) {
+	ctx.SetLabel(LabelActualDeduct, value)
+}
+
+func GetActualDeduct(ctx eocontext.EoContext) string {
+	return ctx.GetLabel(LabelActualDeduct)
+}
+
+func SetCostFloorApplied(ctx eocontext.EoContext, value bool) {
+	ctx.SetLabel(LabelCostFloorApplied, strconv.FormatBool(value))
+}
+
+func GetCostFloorApplied(ctx eocontext.EoContext) bool {
+	v, _ := strconv.ParseBool(ctx.GetLabel(LabelCostFloorApplied))
+	return v
+}
+
+func SetDiscount(ctx eocontext.EoContext, value string) {
+	ctx.SetLabel(LabelDiscount, value)
+}
+
+func GetDiscount(ctx eocontext.EoContext) string {
+	return ctx.GetLabel(LabelDiscount)
+}
+

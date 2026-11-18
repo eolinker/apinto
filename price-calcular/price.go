@@ -38,6 +38,10 @@ const (
 	LabelInputToken = "input_token"
 	// LabelModelType 上下文中传递模型类型的标签名（text/image/video）
 	LabelModelType = "model_type"
+	// LabelCacheToken 上下文中传递 prompt cache 读取/命中 token 数
+	LabelCacheToken = "cache_token"
+	// LabelCacheWrites 上下文中传递 prompt cache 写入 token 数
+	LabelCacheWrites = "cache_writes"
 )
 
 type PricingData struct {
