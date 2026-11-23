@@ -305,6 +305,7 @@ type openAIStreamState struct {
 	buffer               []byte
 	lastThoughtSignature string
 	hasToolCall          bool
+	candidateToolCallIdx map[int]int
 }
 
 const openAIStreamStateKey = "google_openai_stream_state"
@@ -315,7 +316,9 @@ func getOpenAIStreamState(ctx http_service.IHttpContext) *openAIStreamState {
 			return state
 		}
 	}
-	state := &openAIStreamState{}
+	state := &openAIStreamState{
+		candidateToolCallIdx: make(map[int]int),
+	}
 	ctx.WithValue(openAIStreamStateKey, state)
 	return state
 }
@@ -1567,7 +1570,11 @@ func (o *OpenAIChat) streamHandler(ctx http_service.IHttpContext, p []byte) ([]b
 				}
 				if part.FunctionCall != nil {
 					argsBytes, _ := json.Marshal(part.FunctionCall.Args)
-					toolCallIdx := len(toolCalls)
+					if state.candidateToolCallIdx == nil {
+						state.candidateToolCallIdx = make(map[int]int)
+					}
+					toolCallIdx := state.candidateToolCallIdx[candidate.Index]
+					state.candidateToolCallIdx[candidate.Index]++
 					sig := part.ThoughtSignature
 					if sig == "" {
 						sig = state.lastThoughtSignature

@@ -1262,6 +1262,70 @@ func TestStreamHandlerPacketFragmentation(t *testing.T) {
 	}
 }
 
+func TestStreamHandlerMultipleToolCallsIndex(t *testing.T) {
+	chat, _ := NewOpenAIChat("google", "api-key", "", ai_convert.ModelTypeOpenAIChat, 5*time.Second)
+	chatImpl := chat.(*OpenAIChat)
+
+	mCtx := &mockHttpContext{
+		requestId: "req-multi-tool-idx",
+		labels:    map[string]string{},
+	}
+	ai_convert.SetAIModel(mCtx, "gemini-2.5-flash")
+
+	// 模拟连续 3 个独立的 chunk，每个 chunk 各自携带一个 functionCall
+	chunk1 := []byte("data: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"pwsh\",\"args\":{\"command\":\"ls\"}}}]},\"finishReason\":\"\"}]}\n\n")
+	chunk2 := []byte("data: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"file_path\":\"a.txt\"}}}]},\"finishReason\":\"\"}]}\n\n")
+	chunk3 := []byte("data: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"file_path\":\"b.txt\"}}}]},\"finishReason\":\"\"}]}\n\n")
+
+	out1, err := chatImpl.streamHandler(mCtx, chunk1)
+	if err != nil {
+		t.Fatalf("chunk1 failed: %v", err)
+	}
+	var resp1 openai.ChatCompletionStreamResponse
+	clean1 := strings.TrimPrefix(strings.TrimSuffix(string(out1), "\n\n"), "data: ")
+	if err := json.Unmarshal([]byte(clean1), &resp1); err != nil {
+		t.Fatalf("unmarshal chunk1 failed: %v", err)
+	}
+	if len(resp1.Choices[0].Delta.ToolCalls) != 1 {
+		t.Fatalf("expected 1 tool call in chunk1, got %d", len(resp1.Choices[0].Delta.ToolCalls))
+	}
+	if resp1.Choices[0].Delta.ToolCalls[0].Index == nil || *resp1.Choices[0].Delta.ToolCalls[0].Index != 0 {
+		t.Errorf("expected tool_call[0].index to be 0, got %v", resp1.Choices[0].Delta.ToolCalls[0].Index)
+	}
+
+	out2, err := chatImpl.streamHandler(mCtx, chunk2)
+	if err != nil {
+		t.Fatalf("chunk2 failed: %v", err)
+	}
+	var resp2 openai.ChatCompletionStreamResponse
+	clean2 := strings.TrimPrefix(strings.TrimSuffix(string(out2), "\n\n"), "data: ")
+	if err := json.Unmarshal([]byte(clean2), &resp2); err != nil {
+		t.Fatalf("unmarshal chunk2 failed: %v", err)
+	}
+	if len(resp2.Choices[0].Delta.ToolCalls) != 1 {
+		t.Fatalf("expected 1 tool call in chunk2, got %d", len(resp2.Choices[0].Delta.ToolCalls))
+	}
+	if resp2.Choices[0].Delta.ToolCalls[0].Index == nil || *resp2.Choices[0].Delta.ToolCalls[0].Index != 1 {
+		t.Errorf("expected tool_call[1].index to be 1, got %v", resp2.Choices[0].Delta.ToolCalls[0].Index)
+	}
+
+	out3, err := chatImpl.streamHandler(mCtx, chunk3)
+	if err != nil {
+		t.Fatalf("chunk3 failed: %v", err)
+	}
+	var resp3 openai.ChatCompletionStreamResponse
+	clean3 := strings.TrimPrefix(strings.TrimSuffix(string(out3), "\n\n"), "data: ")
+	if err := json.Unmarshal([]byte(clean3), &resp3); err != nil {
+		t.Fatalf("unmarshal chunk3 failed: %v", err)
+	}
+	if len(resp3.Choices[0].Delta.ToolCalls) != 1 {
+		t.Fatalf("expected 1 tool call in chunk3, got %d", len(resp3.Choices[0].Delta.ToolCalls))
+	}
+	if resp3.Choices[0].Delta.ToolCalls[0].Index == nil || *resp3.Choices[0].Delta.ToolCalls[0].Index != 2 {
+		t.Errorf("expected tool_call[2].index to be 2, got %v", resp3.Choices[0].Delta.ToolCalls[0].Index)
+	}
+}
+
 func TestThoughtSignatureFallbackWithSessionAndQueue(t *testing.T) {
 	mCtx := &mockHttpContext{
 		requestId: "req-fallback-1",
