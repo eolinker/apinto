@@ -325,111 +325,132 @@ func TestConvertSchemaToGeminiRefAndEnum(t *testing.T) {
 }
 
 func TestConvertSchemaWithRealLogData(t *testing.T) {
-	// 读取日志文件，验证 49 个工具转换后均无 $ref 且 enum 合法
-	logPath := "ea63c326-32f6-4fa7-8d53-515b87f98bdf.log"
-	data, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Skipf("log file not found, skipping: %v", err)
+	logFiles := []string{
+		"ea63c326-32f6-4fa7-8d53-515b87f98bdf.log",
+		"e429753c-71cf-4bea-8c93-2234aec0cc45.log",
 	}
 
-	var logEntry struct {
-		RequestBody string `json:"request_body"`
-	}
-	if err := json.Unmarshal(data, &logEntry); err != nil {
-		t.Fatalf("unmarshal log entry error: %v", err)
-	}
-
-	var req struct {
-		Tools []struct {
-			Type     string `json:"type"`
-			Function struct {
-				Name        string                 `json:"name"`
-				Parameters  map[string]interface{} `json:"parameters"`
-				Description string                 `json:"description"`
-			} `json:"function"`
-		} `json:"tools"`
-	}
-	if err := json.Unmarshal([]byte(logEntry.RequestBody), &req); err != nil {
-		t.Fatalf("unmarshal request body error: %v", err)
-	}
-
-	if len(req.Tools) == 0 {
-		t.Fatalf("no tools found in request body")
-	}
-
-	for i, tool := range req.Tools {
-		if tool.Function.Parameters != nil {
-			convertSchemaToGemini(tool.Function.Parameters)
-
-			// 检查转换后序列化成 json 字符串，绝不能包含 "$ref"
-			bytes, err := json.Marshal(tool.Function.Parameters)
+	for _, logPath := range logFiles {
+		t.Run(logPath, func(t *testing.T) {
+			data, err := os.ReadFile(logPath)
 			if err != nil {
-				t.Fatalf("marshal tool %d error: %v", i, err)
-			}
-			str := string(bytes)
-			if strings.Contains(str, `"$ref"`) {
-				t.Errorf("tool %d (%s) still contains $ref: %s", i, tool.Function.Name, str)
-			}
-			if strings.Contains(str, `"$defs"`) {
-				t.Errorf("tool %d (%s) still contains $defs: %s", i, tool.Function.Name, str)
+				t.Skipf("log file not found, skipping: %v", err)
 			}
 
-			// 遍历检查所有 enum，必须只能是 string
-			var checkEnums func(v interface{}, path string)
-			checkEnums = func(v interface{}, path string) {
-				switch val := v.(type) {
-				case map[string]interface{}:
-					if enumVal, ok := val["enum"]; ok {
-						arr, isArr := enumVal.([]interface{})
-						if !isArr {
-							t.Errorf("enum at %s is not array: %v", path, enumVal)
-						}
-						for idx, item := range arr {
-							if _, isStr := item.(string); !isStr {
-								t.Errorf("enum element at %s[%d] is not string: %v (type %T)", path, idx, item, item)
-							}
-						}
-					}
-					for k, sub := range val {
-						checkEnums(sub, path+"."+k)
-					}
-				case []interface{}:
-					for idx, sub := range val {
-						checkEnums(sub, fmt.Sprintf("%s[%d]", path, idx))
-					}
-				}
+			var logEntry struct {
+				RequestBody string `json:"request_body"`
 			}
-			checkEnums(tool.Function.Parameters, fmt.Sprintf("tool[%d]", i))
+			if err := json.Unmarshal(data, &logEntry); err != nil {
+				t.Fatalf("unmarshal log entry error: %v", err)
+			}
 
-			// 检查 anyOf 节点不能有任何兄弟字段（Google Vertex/Gemini 强约束）
-			var checkAnyOfSiblings func(v interface{}, path string)
-			checkAnyOfSiblings = func(v interface{}, path string) {
-				switch val := v.(type) {
-				case map[string]interface{}:
-					if anyOfVal, ok := val["anyOf"]; ok {
-						if _, isArr := anyOfVal.([]interface{}); isArr {
-							if len(val) > 1 {
-								var sibs []string
-								for k := range val {
-									if k != "anyOf" {
-										sibs = append(sibs, k)
+			var req struct {
+				Tools []struct {
+					Type     string `json:"type"`
+					Function struct {
+						Name        string                 `json:"name"`
+						Parameters  map[string]interface{} `json:"parameters"`
+						Description string                 `json:"description"`
+					} `json:"function"`
+				} `json:"tools"`
+			}
+			if err := json.Unmarshal([]byte(logEntry.RequestBody), &req); err != nil {
+				t.Fatalf("unmarshal request body error: %v", err)
+			}
+
+			if len(req.Tools) == 0 {
+				t.Fatalf("no tools found in request body")
+			}
+
+			for i, tool := range req.Tools {
+				if tool.Function.Parameters != nil {
+					convertSchemaToGemini(tool.Function.Parameters)
+
+					// 顶层 parameters schema 必须是 type OBJECT，且不能有 anyOf / oneOf
+					if tool.Function.Parameters["type"] != "OBJECT" {
+						t.Errorf("tool %d (%s) top-level type is %v, expected OBJECT", i, tool.Function.Name, tool.Function.Parameters["type"])
+					}
+					if _, hasAnyOf := tool.Function.Parameters["anyOf"]; hasAnyOf {
+						t.Errorf("tool %d (%s) top-level schema has anyOf, which Gemini forbids", i, tool.Function.Name)
+					}
+					if _, hasOneOf := tool.Function.Parameters["oneOf"]; hasOneOf {
+						t.Errorf("tool %d (%s) top-level schema has oneOf, which Gemini forbids", i, tool.Function.Name)
+					}
+					if _, hasProps := tool.Function.Parameters["properties"]; !hasProps {
+						t.Errorf("tool %d (%s) top-level schema missing properties", i, tool.Function.Name)
+					}
+
+					// 检查转换后序列化成 json 字符串，绝不能包含 "$ref"
+					bytes, err := json.Marshal(tool.Function.Parameters)
+					if err != nil {
+						t.Fatalf("marshal tool %d error: %v", i, err)
+					}
+					str := string(bytes)
+					if strings.Contains(str, `"$ref"`) {
+						t.Errorf("tool %d (%s) still contains $ref: %s", i, tool.Function.Name, str)
+					}
+					if strings.Contains(str, `"$defs"`) {
+						t.Errorf("tool %d (%s) still contains $defs: %s", i, tool.Function.Name, str)
+					}
+
+					// 遍历检查所有 enum，必须只能是 string
+					var checkEnums func(v interface{}, path string)
+					checkEnums = func(v interface{}, path string) {
+						switch val := v.(type) {
+						case map[string]interface{}:
+							if enumVal, ok := val["enum"]; ok {
+								arr, isArr := enumVal.([]interface{})
+								if !isArr {
+									t.Errorf("enum at %s is not array: %v", path, enumVal)
+								}
+								for idx, item := range arr {
+									if _, isStr := item.(string); !isStr {
+										t.Errorf("enum element at %s[%d] is not string: %v (type %T)", path, idx, item, item)
 									}
 								}
-								t.Errorf("tool %d (%s) at %s has siblings alongside anyOf: %v", i, tool.Function.Name, path, sibs)
+							}
+							for k, sub := range val {
+								checkEnums(sub, path+"."+k)
+							}
+						case []interface{}:
+							for idx, sub := range val {
+								checkEnums(sub, fmt.Sprintf("%s[%d]", path, idx))
 							}
 						}
 					}
-					for k, sub := range val {
-						checkAnyOfSiblings(sub, path+"."+k)
+					checkEnums(tool.Function.Parameters, fmt.Sprintf("tool[%d]", i))
+
+					// 检查 anyOf 节点不能有任何兄弟字段（Google Vertex/Gemini 强约束）
+					var checkAnyOfSiblings func(v interface{}, path string)
+					checkAnyOfSiblings = func(v interface{}, path string) {
+						switch val := v.(type) {
+						case map[string]interface{}:
+							if anyOfVal, ok := val["anyOf"]; ok {
+								if _, isArr := anyOfVal.([]interface{}); isArr {
+									if len(val) > 1 {
+										var sibs []string
+										for k := range val {
+											if k != "anyOf" {
+												sibs = append(sibs, k)
+											}
+										}
+										t.Errorf("tool %d (%s) at %s has siblings alongside anyOf: %v", i, tool.Function.Name, path, sibs)
+									}
+								}
+							}
+							for k, sub := range val {
+								checkAnyOfSiblings(sub, path+"."+k)
+							}
+						case []interface{}:
+							for idx, sub := range val {
+								checkAnyOfSiblings(sub, fmt.Sprintf("%s[%d]", path, idx))
+							}
+						}
 					}
-				case []interface{}:
-					for idx, sub := range val {
-						checkAnyOfSiblings(sub, fmt.Sprintf("%s[%d]", path, idx))
-					}
+					checkAnyOfSiblings(tool.Function.Parameters, fmt.Sprintf("tool[%d]", i))
 				}
 			}
-			checkAnyOfSiblings(tool.Function.Parameters, fmt.Sprintf("tool[%d]", i))
-		}
+		})
 	}
 }
 

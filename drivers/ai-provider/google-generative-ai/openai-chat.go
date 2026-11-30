@@ -589,6 +589,191 @@ func dereferenceSchema(curr interface{}, root interface{}, visited map[string]bo
 	}
 }
 
+// mergeSchemaProperties merges source properties into target properties map
+func mergeSchemaProperties(target, source map[string]interface{}) {
+	for k, v := range source {
+		existing, exists := target[k]
+		if !exists {
+			if vMap, ok := v.(map[string]interface{}); ok {
+				target[k] = deepCopyMap(vMap)
+			} else {
+				target[k] = v
+			}
+			continue
+		}
+
+		existingMap, ok1 := existing.(map[string]interface{})
+		newMap, ok2 := v.(map[string]interface{})
+		if ok1 && ok2 {
+			// Merge enum if both have enum
+			existingEnum, hasExistingEnum := existingMap["enum"].([]interface{})
+			newEnum, hasNewEnum := newMap["enum"].([]interface{})
+			if hasExistingEnum && hasNewEnum {
+				enumSet := make(map[string]bool)
+				var combinedEnum []interface{}
+				for _, item := range existingEnum {
+					s := fmt.Sprintf("%v", item)
+					if !enumSet[s] {
+						enumSet[s] = true
+						combinedEnum = append(combinedEnum, item)
+					}
+				}
+				for _, item := range newEnum {
+					s := fmt.Sprintf("%v", item)
+					if !enumSet[s] {
+						enumSet[s] = true
+						combinedEnum = append(combinedEnum, item)
+					}
+				}
+				existingMap["enum"] = combinedEnum
+			} else if !hasExistingEnum && hasNewEnum {
+				delete(existingMap, "enum")
+			}
+
+			// Preserve / merge description
+			if desc, ok := existingMap["description"].(string); !ok || desc == "" {
+				if newDesc, ok := newMap["description"].(string); ok && newDesc != "" {
+					existingMap["description"] = newDesc
+				}
+			}
+
+			// Merge nullable
+			if n, ok := newMap["nullable"].(bool); ok && n {
+				existingMap["nullable"] = true
+			}
+		}
+	}
+}
+
+// flattenAndMergeTopLevelUnion flattens and merges top-level oneOf/anyOf schemas into a single OBJECT schema.
+// Google Gemini requires functionDeclaration parameters to be of type OBJECT and rejects schemas with top-level anyOf/oneOf.
+func flattenAndMergeTopLevelUnion(schema map[string]interface{}) {
+	hasUnion := false
+	if _, ok := schema["oneOf"]; ok {
+		hasUnion = true
+	} else if _, ok := schema["anyOf"]; ok {
+		hasUnion = true
+	}
+	if !hasUnion {
+		return
+	}
+
+	mergedProps := make(map[string]interface{})
+	if existingProps, ok := schema["properties"].(map[string]interface{}); ok {
+		mergeSchemaProperties(mergedProps, existingProps)
+	}
+
+	var branches []map[string]interface{}
+	var collect func(node interface{})
+	collect = func(node interface{}) {
+		m, ok := node.(map[string]interface{})
+		if !ok {
+			return
+		}
+
+		if props, ok := m["properties"].(map[string]interface{}); ok && len(props) > 0 {
+			mergeSchemaProperties(mergedProps, props)
+		}
+
+		hasSubUnion := false
+		if oneOfList, ok := m["oneOf"].([]interface{}); ok && len(oneOfList) > 0 {
+			hasSubUnion = true
+			for _, sub := range oneOfList {
+				collect(sub)
+			}
+		}
+		if anyOfList, ok := m["anyOf"].([]interface{}); ok && len(anyOfList) > 0 {
+			hasSubUnion = true
+			for _, sub := range anyOfList {
+				collect(sub)
+			}
+		}
+
+		if !hasSubUnion {
+			branches = append(branches, m)
+		}
+	}
+
+	if oneOfList, ok := schema["oneOf"].([]interface{}); ok {
+		for _, sub := range oneOfList {
+			collect(sub)
+		}
+	}
+	if anyOfList, ok := schema["anyOf"].([]interface{}); ok {
+		for _, sub := range anyOfList {
+			collect(sub)
+		}
+	}
+
+	delete(schema, "oneOf")
+	delete(schema, "anyOf")
+
+	// Calculate common required fields across all leaf branches
+	var commonRequired []interface{}
+	if len(branches) > 0 {
+		var branchRequiredSets []map[string]bool
+		for _, b := range branches {
+			bReqList, _ := b["required"].([]interface{})
+			bReqSet := make(map[string]bool)
+			for _, r := range bReqList {
+				if rStr, ok := r.(string); ok {
+					bReqSet[rStr] = true
+				}
+			}
+			branchRequiredSets = append(branchRequiredSets, bReqSet)
+		}
+
+		b0ReqList, _ := branches[0]["required"].([]interface{})
+		for _, r := range b0ReqList {
+			candidate, ok := r.(string)
+			if !ok {
+				continue
+			}
+			inAll := true
+			for _, otherSet := range branchRequiredSets[1:] {
+				if !otherSet[candidate] {
+					inAll = false
+					break
+				}
+			}
+			if inAll {
+				if _, ok := mergedProps[candidate]; ok {
+					commonRequired = append(commonRequired, candidate)
+				}
+			}
+		}
+	}
+
+	// Keep any top-level required fields that exist in mergedProps
+	if topReq, ok := schema["required"].([]interface{}); ok {
+		for _, r := range topReq {
+			if rStr, ok := r.(string); ok {
+				if _, exists := mergedProps[rStr]; exists {
+					already := false
+					for _, cr := range commonRequired {
+						if cr == rStr {
+							already = true
+							break
+						}
+					}
+					if !already {
+						commonRequired = append(commonRequired, rStr)
+					}
+				}
+			}
+		}
+	}
+
+	schema["type"] = "OBJECT"
+	schema["properties"] = mergedProps
+
+	if len(commonRequired) > 0 {
+		schema["required"] = commonRequired
+	} else {
+		delete(schema, "required")
+	}
+}
+
 // convertSchemaToGemini recursively changes lowercase parameter types (like "string", "object") to Gemini uppercase (like "STRING", "OBJECT"),
 // inlines $ref schemas, normalizes multi-types / nullables (like ["number", "null"]), normalizes enums, and removes JSON Schema fields not supported by Gemini.
 func convertSchemaToGemini(schema map[string]interface{}) {
@@ -599,7 +784,19 @@ func convertSchemaToGemini(schema map[string]interface{}) {
 	// 0. Dereference any $ref references before definitions are stripped
 	dereferenceSchema(schema, schema, nil)
 
+	// 0.1 Flatten and merge top-level union schemas (oneOf / anyOf) into a single OBJECT schema,
+	// because Gemini functionDeclaration parameters must be of type OBJECT and cannot have top-level anyOf/oneOf.
+	flattenAndMergeTopLevelUnion(schema)
+
 	convertSchemaInternal(schema)
+
+	// Ensure top-level schema is always type OBJECT and has properties
+	schema["type"] = "OBJECT"
+	if _, ok := schema["properties"].(map[string]interface{}); !ok {
+		schema["properties"] = make(map[string]interface{})
+	}
+	delete(schema, "anyOf")
+	delete(schema, "oneOf")
 }
 
 func convertSchemaInternal(schema map[string]interface{}) {
