@@ -326,7 +326,7 @@ func TestConvertSchemaToGeminiRefAndEnum(t *testing.T) {
 
 func TestConvertSchemaWithRealLogData(t *testing.T) {
 	// 读取日志文件，验证 49 个工具转换后均无 $ref 且 enum 合法
-	logPath := "510509fe-dbe5-4739-aabb-d97ff3a3d320.log"
+	logPath := "ea63c326-32f6-4fa7-8d53-515b87f98bdf.log"
 	data, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Skipf("log file not found, skipping: %v", err)
@@ -400,6 +400,35 @@ func TestConvertSchemaWithRealLogData(t *testing.T) {
 				}
 			}
 			checkEnums(tool.Function.Parameters, fmt.Sprintf("tool[%d]", i))
+
+			// 检查 anyOf 节点不能有任何兄弟字段（Google Vertex/Gemini 强约束）
+			var checkAnyOfSiblings func(v interface{}, path string)
+			checkAnyOfSiblings = func(v interface{}, path string) {
+				switch val := v.(type) {
+				case map[string]interface{}:
+					if anyOfVal, ok := val["anyOf"]; ok {
+						if _, isArr := anyOfVal.([]interface{}); isArr {
+							if len(val) > 1 {
+								var sibs []string
+								for k := range val {
+									if k != "anyOf" {
+										sibs = append(sibs, k)
+									}
+								}
+								t.Errorf("tool %d (%s) at %s has siblings alongside anyOf: %v", i, tool.Function.Name, path, sibs)
+							}
+						}
+					}
+					for k, sub := range val {
+						checkAnyOfSiblings(sub, path+"."+k)
+					}
+				case []interface{}:
+					for idx, sub := range val {
+						checkAnyOfSiblings(sub, fmt.Sprintf("%s[%d]", path, idx))
+					}
+				}
+			}
+			checkAnyOfSiblings(tool.Function.Parameters, fmt.Sprintf("tool[%d]", i))
 		}
 	}
 }
@@ -870,7 +899,7 @@ func TestRequestConvert(t *testing.T) {
 	}
 
 	// 验证路径设置
-	expectedPath := "/v1beta/models/gemini-1.5-pro:generateContent"
+	expectedPath := "/v1beta/publishers/google/models/gemini-1.5-pro:generateContent"
 	if mCtx.proxy.uri.path != expectedPath {
 		t.Errorf("expected path %s, got %s", expectedPath, mCtx.proxy.uri.path)
 	}
@@ -1292,17 +1321,16 @@ func TestConvertSchemaWithMultiTypeAndNull(t *testing.T) {
 		t.Errorf("expected multi.anyOf with 2 items, got %v", multiProp["anyOf"])
 	}
 
-	// 3. 验证 outputSchema 过滤 null 并设置 nullable: true
+	// 3. 验证 outputSchema 过滤 null 并解包单分支 anyOf，同时设置 nullable: true
 	outSchema := props["outputSchema"].(map[string]interface{})
 	if outSchema["nullable"] != true {
 		t.Errorf("expected outputSchema.nullable to be true, got %v", outSchema["nullable"])
 	}
-	anyOf := outSchema["anyOf"].([]interface{})
-	if len(anyOf) != 1 {
-		t.Errorf("expected outputSchema.anyOf to have 1 item after null removal, got %d", len(anyOf))
+	if _, hasAnyOf := outSchema["anyOf"]; hasAnyOf {
+		t.Errorf("expected outputSchema.anyOf to be unwrapped to avoid anyOf with siblings")
 	}
-	if anyOf[0].(map[string]interface{})["type"] != "OBJECT" {
-		t.Errorf("expected remaining anyOf item type to be OBJECT, got %v", anyOf[0].(map[string]interface{})["type"])
+	if outSchema["type"] != "OBJECT" {
+		t.Errorf("expected unwrapped outputSchema type to be OBJECT, got %v", outSchema["type"])
 	}
 
 	// 4. 验证 oneOf 转换为 anyOf

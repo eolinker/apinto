@@ -726,29 +726,119 @@ func convertSchemaInternal(schema map[string]interface{}) {
 		}
 	}
 
-	// 6. Recurse into anyOf / allOf and clean null branches
-	for _, key := range []string{"anyOf", "allOf"} {
-		if arr, ok := schema[key].([]interface{}); ok {
-			var newArr []interface{}
-			for _, elem := range arr {
-				if elemMap, ok := elem.(map[string]interface{}); ok {
-					convertSchemaInternal(elemMap)
-					// If the branch is just a null type, hoist nullable=true and filter it out
-					t, hasType := elemMap["type"].(string)
-					isPureNull := (hasType && strings.EqualFold(t, "null")) || (!hasType && len(elemMap) == 0) || (elemMap["nullable"] == true && len(elemMap) == 1)
-					if isPureNull {
-						schema["nullable"] = true
-						continue
+	// 6. Recurse into anyOf and clean null branches
+	if arr, ok := schema["anyOf"].([]interface{}); ok {
+		var newArr []interface{}
+		for _, elem := range arr {
+			if elemMap, ok := elem.(map[string]interface{}); ok {
+				convertSchemaInternal(elemMap)
+				// If the branch is just a null type, hoist nullable=true and filter it out
+				t, hasType := elemMap["type"].(string)
+				isPureNull := (hasType && strings.EqualFold(t, "null")) || (!hasType && len(elemMap) == 0) || (elemMap["nullable"] == true && len(elemMap) == 1)
+				if isPureNull {
+					schema["nullable"] = true
+					continue
+				}
+				newArr = append(newArr, elemMap)
+			} else {
+				newArr = append(newArr, elem)
+			}
+		}
+		if len(newArr) == 0 {
+			delete(schema, "anyOf")
+		} else {
+			schema["anyOf"] = newArr
+		}
+	}
+
+	// Handle allOf by merging its properties and required into schema, as Gemini does not support allOf
+	if allOf, ok := schema["allOf"].([]interface{}); ok {
+		delete(schema, "allOf")
+		for _, elem := range allOf {
+			if elemMap, ok := elem.(map[string]interface{}); ok {
+				convertSchemaInternal(elemMap)
+				if p, ok := elemMap["properties"].(map[string]interface{}); ok {
+					if existingP, ok := schema["properties"].(map[string]interface{}); ok {
+						for pk, pv := range p {
+							if _, exists := existingP[pk]; !exists {
+								existingP[pk] = pv
+							}
+						}
+					} else {
+						schema["properties"] = p
 					}
-					newArr = append(newArr, elemMap)
-				} else {
-					newArr = append(newArr, elem)
+				}
+				if r, ok := elemMap["required"].([]interface{}); ok {
+					if existingR, ok := schema["required"].([]interface{}); ok {
+						schema["required"] = append(existingR, r...)
+					} else {
+						schema["required"] = r
+					}
 				}
 			}
-			if len(newArr) == 0 {
-				delete(schema, key)
-			} else {
-				schema[key] = newArr
+		}
+	}
+
+	// 7. Sanitize anyOf for Gemini / Vertex AI constraint:
+	// "When using any_of, it must be the only field set."
+	//
+	// Case A: While anyOf has exactly 1 element, unwrap it into the schema.
+	// This collapses shapes like anyOf: [{"type": "STRING"}] + nullable: true into a clean single schema.
+	for {
+		anyOfArr, ok := schema["anyOf"].([]interface{})
+		if !ok || len(anyOfArr) != 1 {
+			break
+		}
+		single, ok := anyOfArr[0].(map[string]interface{})
+		if !ok {
+			break
+		}
+		delete(schema, "anyOf")
+		for k, v := range single {
+			if k == "description" {
+				if _, has := schema["description"]; has {
+					continue
+				}
+			}
+			if k == "nullable" {
+				if n, ok := schema["nullable"].(bool); ok && n {
+					continue
+				}
+			}
+			schema[k] = v
+		}
+		if t, ok := schema["type"].(string); ok && t != "OBJECT" {
+			delete(schema, "properties")
+			delete(schema, "required")
+		}
+	}
+
+	// Case B: If anyOf has > 1 elements, it is a multi-branch union.
+	// Gemini requires: "When using any_of, it must be the only field set."
+	// Therefore, propagate metadata (description, nullable) to branches if missing,
+	// and delete all other sibling keys on this node so anyOf is the only field.
+	if anyOfArr, ok := schema["anyOf"].([]interface{}); ok && len(anyOfArr) > 1 {
+		if desc, ok := schema["description"].(string); ok && desc != "" {
+			for _, item := range anyOfArr {
+				if itemMap, ok := item.(map[string]interface{}); ok {
+					if _, hasDesc := itemMap["description"]; !hasDesc {
+						itemMap["description"] = desc
+					}
+				}
+			}
+		}
+		if nullable, ok := schema["nullable"].(bool); ok && nullable {
+			for _, item := range anyOfArr {
+				if itemMap, ok := item.(map[string]interface{}); ok {
+					if _, hasNullable := itemMap["nullable"]; !hasNullable {
+						itemMap["nullable"] = true
+					}
+				}
+			}
+		}
+		for k := range schema {
+			if k != "anyOf" {
+				delete(schema, k)
 			}
 		}
 	}
