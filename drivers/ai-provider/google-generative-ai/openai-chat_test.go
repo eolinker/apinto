@@ -219,6 +219,191 @@ func TestConvertSchemaToGeminiAnyOf(t *testing.T) {
 	}
 }
 
+func TestConvertSchemaToGeminiRefAndEnum(t *testing.T) {
+	// 测试 1: $defs 和 $ref 解引用展开
+	schemaWithRef := map[string]interface{}{
+		"$defs": map[string]interface{}{
+			"__schema0": map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"id": map[string]interface{}{
+						"$ref": "#/$defs/__schema1",
+					},
+					"mode": map[string]interface{}{
+						"type": "string",
+						"enum": []interface{}{"view", "edit"},
+					},
+				},
+				"required": []interface{}{"id", "mode"},
+			},
+			"__schema1": map[string]interface{}{
+				"type": "string",
+			},
+		},
+		"type": "object",
+		"properties": map[string]interface{}{
+			"action": map[string]interface{}{
+				"$ref": "#/$defs/__schema0",
+			},
+			// 测试 2: 布尔字段包含 enum: [true] 必须被清理，避免 Google API 报 TYPE_STRING 错误
+			"allowAsync": map[string]interface{}{
+				"type": "boolean",
+				"enum": []interface{}{true},
+			},
+			// 测试 3: 整型/数值字段包含 enum 也被清理
+			"count": map[string]interface{}{
+				"type": "integer",
+				"enum": []interface{}{1, 2, 3},
+			},
+			// 测试 4: 字符串字段包含非 string 元素被转换为 string
+			"code": map[string]interface{}{
+				"type": "string",
+				"enum": []interface{}{200, 404, "500"},
+			},
+		},
+	}
+
+	convertSchemaToGemini(schemaWithRef)
+
+	// 验证 $defs 被移除
+	if _, ok := schemaWithRef["$defs"]; ok {
+		t.Errorf("$defs should be removed from root")
+	}
+
+	props := schemaWithRef["properties"].(map[string]interface{})
+
+	// 验证 action 节点中的 $ref 被解引用展开
+	action := props["action"].(map[string]interface{})
+	if _, ok := action["$ref"]; ok {
+		t.Errorf("$ref should be removed after inlining")
+	}
+	if action["type"] != "OBJECT" {
+		t.Errorf("expected action.type to be OBJECT, got %v", action["type"])
+	}
+	actionProps := action["properties"].(map[string]interface{})
+	idProp := actionProps["id"].(map[string]interface{})
+	if _, ok := idProp["$ref"]; ok {
+		t.Errorf("nested $ref should be resolved")
+	}
+	if idProp["type"] != "STRING" {
+		t.Errorf("expected id.type to be STRING, got %v", idProp["type"])
+	}
+
+	// 验证 allowAsync 的 enum 已被清除，且 type 为 BOOLEAN
+	allowAsync := props["allowAsync"].(map[string]interface{})
+	if allowAsync["type"] != "BOOLEAN" {
+		t.Errorf("expected allowAsync.type to be BOOLEAN, got %v", allowAsync["type"])
+	}
+	if _, ok := allowAsync["enum"]; ok {
+		t.Errorf("allowAsync.enum should be removed for non-string types")
+	}
+
+	// 验证 count 的 enum 已被清除，且 type 为 INTEGER
+	count := props["count"].(map[string]interface{})
+	if count["type"] != "INTEGER" {
+		t.Errorf("expected count.type to be INTEGER, got %v", count["type"])
+	}
+	if _, ok := count["enum"]; ok {
+		t.Errorf("count.enum should be removed for non-string types")
+	}
+
+	// 验证 code 的 enum 元素全部转换为 string
+	code := props["code"].(map[string]interface{})
+	if code["type"] != "STRING" {
+		t.Errorf("expected code.type to be STRING, got %v", code["type"])
+	}
+	codeEnum, ok := code["enum"].([]interface{})
+	if !ok {
+		t.Fatalf("expected code.enum to be []interface{}")
+	}
+	expectedCodeEnum := []string{"200", "404", "500"}
+	for i, v := range codeEnum {
+		if v != expectedCodeEnum[i] {
+			t.Errorf("expected code.enum[%d] = %s, got %v", i, expectedCodeEnum[i], v)
+		}
+	}
+}
+
+func TestConvertSchemaWithRealLogData(t *testing.T) {
+	// 读取日志文件，验证 49 个工具转换后均无 $ref 且 enum 合法
+	logPath := "510509fe-dbe5-4739-aabb-d97ff3a3d320.log"
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Skipf("log file not found, skipping: %v", err)
+	}
+
+	var logEntry struct {
+		RequestBody string `json:"request_body"`
+	}
+	if err := json.Unmarshal(data, &logEntry); err != nil {
+		t.Fatalf("unmarshal log entry error: %v", err)
+	}
+
+	var req struct {
+		Tools []struct {
+			Type     string `json:"type"`
+			Function struct {
+				Name        string                 `json:"name"`
+				Parameters  map[string]interface{} `json:"parameters"`
+				Description string                 `json:"description"`
+			} `json:"function"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal([]byte(logEntry.RequestBody), &req); err != nil {
+		t.Fatalf("unmarshal request body error: %v", err)
+	}
+
+	if len(req.Tools) == 0 {
+		t.Fatalf("no tools found in request body")
+	}
+
+	for i, tool := range req.Tools {
+		if tool.Function.Parameters != nil {
+			convertSchemaToGemini(tool.Function.Parameters)
+
+			// 检查转换后序列化成 json 字符串，绝不能包含 "$ref"
+			bytes, err := json.Marshal(tool.Function.Parameters)
+			if err != nil {
+				t.Fatalf("marshal tool %d error: %v", i, err)
+			}
+			str := string(bytes)
+			if strings.Contains(str, `"$ref"`) {
+				t.Errorf("tool %d (%s) still contains $ref: %s", i, tool.Function.Name, str)
+			}
+			if strings.Contains(str, `"$defs"`) {
+				t.Errorf("tool %d (%s) still contains $defs: %s", i, tool.Function.Name, str)
+			}
+
+			// 遍历检查所有 enum，必须只能是 string
+			var checkEnums func(v interface{}, path string)
+			checkEnums = func(v interface{}, path string) {
+				switch val := v.(type) {
+				case map[string]interface{}:
+					if enumVal, ok := val["enum"]; ok {
+						arr, isArr := enumVal.([]interface{})
+						if !isArr {
+							t.Errorf("enum at %s is not array: %v", path, enumVal)
+						}
+						for idx, item := range arr {
+							if _, isStr := item.(string); !isStr {
+								t.Errorf("enum element at %s[%d] is not string: %v (type %T)", path, idx, item, item)
+							}
+						}
+					}
+					for k, sub := range val {
+						checkEnums(sub, path+"."+k)
+					}
+				case []interface{}:
+					for idx, sub := range val {
+						checkEnums(sub, fmt.Sprintf("%s[%d]", path, idx))
+					}
+				}
+			}
+			checkEnums(tool.Function.Parameters, fmt.Sprintf("tool[%d]", i))
+		}
+	}
+}
+
 func TestExtractExtraContentSignatures(t *testing.T) {
 	body := []byte(`{
 		"messages": [

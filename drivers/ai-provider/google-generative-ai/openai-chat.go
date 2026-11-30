@@ -470,16 +470,146 @@ type GeminiUsageMetadata struct {
 	TotalTokenCount      int `json:"totalTokenCount"`
 }
 
+// resolveJSONPointer resolves a JSON pointer string like "#/$defs/xxx" or "#/definitions/xxx"
+// against the root schema map.
+func resolveJSONPointer(root interface{}, ref string) interface{} {
+	if ref == "#" || ref == "" {
+		return root
+	}
+	ref = strings.TrimPrefix(ref, "#")
+	if strings.HasPrefix(ref, "/") {
+		ref = ref[1:]
+	} else {
+		// If ref does not start with "/", check if it directly matches a definition in $defs or definitions
+		if rootMap, ok := root.(map[string]interface{}); ok {
+			for _, defKey := range []string{"$defs", "definitions"} {
+				if defs, ok := rootMap[defKey].(map[string]interface{}); ok {
+					if val, ok := defs[ref]; ok {
+						return val
+					}
+				}
+			}
+		}
+	}
+	tokens := strings.Split(ref, "/")
+	curr := root
+	for _, token := range tokens {
+		token = strings.ReplaceAll(token, "~1", "/")
+		token = strings.ReplaceAll(token, "~0", "~")
+
+		switch c := curr.(type) {
+		case map[string]interface{}:
+			val, ok := c[token]
+			if !ok {
+				return nil
+			}
+			curr = val
+		default:
+			return nil
+		}
+	}
+	return curr
+}
+
+func deepCopyMap(src map[string]interface{}) map[string]interface{} {
+	if src == nil {
+		return nil
+	}
+	out := make(map[string]interface{}, len(src))
+	for k, v := range src {
+		out[k] = deepCopyValue(v)
+	}
+	return out
+}
+
+func deepCopyValue(v interface{}) interface{} {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		return deepCopyMap(val)
+	case []interface{}:
+		out := make([]interface{}, len(val))
+		for i, item := range val {
+			out[i] = deepCopyValue(item)
+		}
+		return out
+	default:
+		return val
+	}
+}
+
+// dereferenceSchema recursively inlines $ref pointers found in the schema using definitions from the root.
+func dereferenceSchema(curr interface{}, root interface{}, visited map[string]bool) {
+	if visited == nil {
+		visited = make(map[string]bool)
+	}
+
+	switch node := curr.(type) {
+	case map[string]interface{}:
+		if refVal, ok := node["$ref"].(string); ok && refVal != "" {
+			if visited[refVal] {
+				// Circular reference detected, remove $ref to avoid infinite recursion
+				delete(node, "$ref")
+				if _, hasType := node["type"]; !hasType {
+					node["type"] = "object"
+				}
+				return
+			}
+
+			target := resolveJSONPointer(root, refVal)
+			if targetMap, ok := target.(map[string]interface{}); ok {
+				targetCopy := deepCopyMap(targetMap)
+				newVisited := make(map[string]bool, len(visited)+1)
+				for k, v := range visited {
+					newVisited[k] = v
+				}
+				newVisited[refVal] = true
+
+				dereferenceSchema(targetCopy, root, newVisited)
+
+				delete(node, "$ref")
+				for k, v := range targetCopy {
+					if _, exists := node[k]; !exists {
+						node[k] = v
+					}
+				}
+			} else {
+				// Cannot resolve reference, remove $ref to avoid sending unsupported field to Gemini
+				delete(node, "$ref")
+			}
+		}
+
+		for _, v := range node {
+			dereferenceSchema(v, root, visited)
+		}
+
+	case []interface{}:
+		for _, item := range node {
+			dereferenceSchema(item, root, visited)
+		}
+	}
+}
+
 // convertSchemaToGemini recursively changes lowercase parameter types (like "string", "object") to Gemini uppercase (like "STRING", "OBJECT"),
-// normalizes multi-types / nullables (like ["number", "null"]), and removes JSON Schema fields not supported by Gemini.
+// inlines $ref schemas, normalizes multi-types / nullables (like ["number", "null"]), normalizes enums, and removes JSON Schema fields not supported by Gemini.
 func convertSchemaToGemini(schema map[string]interface{}) {
+	if schema == nil {
+		return
+	}
+
+	// 0. Dereference any $ref references before definitions are stripped
+	dereferenceSchema(schema, schema, nil)
+
+	convertSchemaInternal(schema)
+}
+
+func convertSchemaInternal(schema map[string]interface{}) {
 	if schema == nil {
 		return
 	}
 
 	// 1. Remove unsupported JSON Schema keywords for Gemini
 	unsupportedKeys := []string{
-		"$schema", "$id", "$comment", "$defs", "definitions",
+		"$schema", "$id", "$comment", "$defs", "definitions", "$ref",
 		"title",
 		"additionalProperties", "patternProperties", "propertyNames",
 		"dependencies", "dependentRequired", "dependentSchemas",
@@ -545,33 +675,64 @@ func convertSchemaToGemini(schema map[string]interface{}) {
 		}
 	}
 
-	// 3. Recurse into properties
+	// 3. Handle enum normalization for Gemini
+	if enumRaw, ok := schema["enum"]; ok {
+		currentType, _ := schema["type"].(string)
+		currentTypeUpper := strings.ToUpper(currentType)
+
+		// Gemini only supports enum for STRING type.
+		// If type is explicitly non-STRING (e.g. BOOLEAN, INTEGER, NUMBER, OBJECT, ARRAY), remove enum.
+		if currentTypeUpper != "" && currentTypeUpper != "STRING" {
+			delete(schema, "enum")
+		} else {
+			if enumArr, ok := enumRaw.([]interface{}); ok {
+				var stringEnums []interface{}
+				for _, item := range enumArr {
+					if item != nil {
+						stringEnums = append(stringEnums, fmt.Sprintf("%v", item))
+					}
+				}
+				if len(stringEnums) > 0 {
+					schema["enum"] = stringEnums
+					if currentTypeUpper == "" {
+						schema["type"] = "STRING"
+					}
+				} else {
+					delete(schema, "enum")
+				}
+			} else {
+				delete(schema, "enum")
+			}
+		}
+	}
+
+	// 4. Recurse into properties
 	if props, ok := schema["properties"].(map[string]interface{}); ok {
 		for _, prop := range props {
 			if propMap, ok := prop.(map[string]interface{}); ok {
-				convertSchemaToGemini(propMap)
+				convertSchemaInternal(propMap)
 			}
 		}
 	}
 
-	// 4. Recurse into items
+	// 5. Recurse into items
 	if items, ok := schema["items"].(map[string]interface{}); ok {
-		convertSchemaToGemini(items)
+		convertSchemaInternal(items)
 	} else if itemsArr, ok := schema["items"].([]interface{}); ok {
 		for _, item := range itemsArr {
 			if itemMap, ok := item.(map[string]interface{}); ok {
-				convertSchemaToGemini(itemMap)
+				convertSchemaInternal(itemMap)
 			}
 		}
 	}
 
-	// 5. Recurse into anyOf / allOf and clean null branches
+	// 6. Recurse into anyOf / allOf and clean null branches
 	for _, key := range []string{"anyOf", "allOf"} {
 		if arr, ok := schema[key].([]interface{}); ok {
 			var newArr []interface{}
 			for _, elem := range arr {
 				if elemMap, ok := elem.(map[string]interface{}); ok {
-					convertSchemaToGemini(elemMap)
+					convertSchemaInternal(elemMap)
 					// If the branch is just a null type, hoist nullable=true and filter it out
 					t, hasType := elemMap["type"].(string)
 					isPureNull := (hasType && strings.EqualFold(t, "null")) || (!hasType && len(elemMap) == 0) || (elemMap["nullable"] == true && len(elemMap) == 1)
