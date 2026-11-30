@@ -2381,9 +2381,9 @@ func TestApplyCostFloorAndRecord(t *testing.T) {
 		ctx := newMockHttpContext(map[string]string{}, &mockResponse{})
 		context_label.SetDiscount(ctx, "0.8") // 8折
 
-		saleAmount := 10.0
+		saleAmount := 8.0
 		costAmount := 5.0
-		// 折后销售价 10.0 * 0.8 = 8.0 > 成本价 5.0
+		// 折后销售价 8.0 > 成本价 5.0
 		actual := applyCostFloorAndRecord(ctx, saleAmount, costAmount)
 		if actual != 8.0 {
 			t.Errorf("actual deduct got %f, want 8.0", actual)
@@ -2403,9 +2403,9 @@ func TestApplyCostFloorAndRecord(t *testing.T) {
 		ctx := newMockHttpContext(map[string]string{}, &mockResponse{})
 		context_label.SetDiscount(ctx, "0.4") // 4折
 
-		saleAmount := 10.0
+		saleAmount := 4.0
 		costAmount := 6.0
-		// 折后销售价 10.0 * 0.4 = 4.0 < 成本价 6.0，触发保底
+		// 折后销售价 4.0 < 成本价 6.0，触发保底
 		actual := applyCostFloorAndRecord(ctx, saleAmount, costAmount)
 		if actual != 6.0 {
 			t.Errorf("actual deduct got %f, want 6.0", actual)

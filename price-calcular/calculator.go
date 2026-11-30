@@ -373,6 +373,22 @@ func (c *Calculator) CalculateFromChunk(ctx eocontext.EoContext, enableBalance b
 	return c.CalculateFromVariables(params, mr)
 }
 
+// ParseDiscount 解析折扣字符串。若为空或<=0默认 1.0；若 > 1 则按百分比除以 100；否则直接使用浮点数。
+func ParseDiscount(dStr string) float64 {
+	dStr = strings.TrimSpace(dStr)
+	if dStr == "" {
+		return 1.0
+	}
+	d, err := strconv.ParseFloat(dStr, 64)
+	if err != nil || d <= 0 {
+		return 1.0
+	}
+	if d > 1.0 {
+		return d / 100.0
+	}
+	return d
+}
+
 // 生成计费参数
 func (c *Calculator) generateParams(ctx eocontext.EoContext, vars map[string]interface{}, pricingData *PricingData, matchedRule *ProcessedRule) (map[string]interface{}, error) {
 	var plan *PricePlan
@@ -411,25 +427,50 @@ func (c *Calculator) generateParams(ctx eocontext.EoContext, vars map[string]int
 	for k, v := range plan.Cost {
 		params["cost_"+k] = v
 	}
-	for k, v := range plan.Sale {
-		params["sale_"+k] = v
+
+	discount := 1.0
+	if ctx != nil {
+		if dStr := context_label.GetDiscount(ctx); dStr != "" {
+			discount = ParseDiscount(dStr)
+		}
 	}
+
+	costFloorApplied := false
+	actualSale := make(map[string]float64, len(plan.Sale))
+	for k, v := range plan.Sale {
+		actualUnit := v * discount
+		if costUnit, ok := plan.Cost[k]; ok {
+			if actualUnit < costUnit {
+				actualUnit = costUnit
+				costFloorApplied = true
+			}
+		}
+		actualSale[k] = actualUnit
+		params["sale_"+k] = actualUnit
+	}
+
 	for k, v := range plan.Official {
 		params["official_"+k] = v
 	}
 	for k, v := range plan.Marked {
 		params["marked_"+k] = v
 	}
-	context_label.SetPriceCost(ctx, plan.Cost)
-	context_label.SetPriceSale(ctx, plan.Sale)
-	context_label.SetPriceOfficial(ctx, plan.Official)
-	context_label.SetPriceMarked(ctx, plan.Marked)
-	context_label.SetPriceUnit(ctx, matchedRule.billingMode)
-	if matchedRule.costExpr != nil {
-		context_label.SetNumExprCost(ctx, matchedRule.costExpr.NumExpr(params))
-	}
-	if matchedRule.saleExpr != nil {
-		context_label.SetNumExprSale(ctx, matchedRule.saleExpr.NumExpr(params))
+
+	if ctx != nil {
+		if costFloorApplied {
+			context_label.SetCostFloorApplied(ctx, true)
+		}
+		context_label.SetPriceCost(ctx, plan.Cost)
+		context_label.SetPriceSale(ctx, actualSale)
+		context_label.SetPriceOfficial(ctx, plan.Official)
+		context_label.SetPriceMarked(ctx, plan.Marked)
+		context_label.SetPriceUnit(ctx, matchedRule.billingMode)
+		if matchedRule.costExpr != nil {
+			context_label.SetNumExprCost(ctx, matchedRule.costExpr.NumExpr(params))
+		}
+		if matchedRule.saleExpr != nil {
+			context_label.SetNumExprSale(ctx, matchedRule.saleExpr.NumExpr(params))
+		}
 	}
 	return params, nil
 }
@@ -488,61 +529,12 @@ func (c *Calculator) CalculateByRule(ctx eocontext.EoContext, pricingData *Prici
 		return nil, errors.New("matched rule is not of type *ProcessedRule")
 	}
 
-	// 2. 从 pricingData 中获取对应的价格包 Plan
-	plan := pricingData.Strategy[matchedRule.id]
-	if plan == nil {
-		return nil, fmt.Errorf("neither price plan for rule '%s' configured in strategy", matchedRule.id)
+	params, err := c.generateParams(ctx, vars, pricingData, matchedRule)
+	if err != nil {
+		return nil, err
 	}
 
-	// 3. 构建公式运行所需的上下文变量 map
-	params := make(map[string]interface{}, len(vars)+len(plan.Cost)+len(plan.Sale)+len(plan.Official)+len(plan.Marked)+2)
-	for k, v := range vars {
-		params[k] = v
-		if k == context_label.LabelCacheToken {
-			context_label.SetCacheToken(ctx, fmt.Sprintf("%v", v))
-		} else if k == context_label.LabelCacheWrites {
-			context_label.SetCacheWrites(ctx, fmt.Sprintf("%v", v))
-		}
-	}
-	if _, ok := vars[context_label.LabelCacheToken]; !ok {
-		if ct := context_label.GetCacheToken(ctx); ct != "" {
-			if f, err := strconv.ParseFloat(ct, 64); err == nil {
-				params[context_label.LabelCacheToken] = f
-			}
-		}
-	}
-	if _, ok := vars[context_label.LabelCacheWrites]; !ok {
-		if cw := context_label.GetCacheWrites(ctx); cw != "" {
-			if f, err := strconv.ParseFloat(cw, 64); err == nil {
-				params[context_label.LabelCacheWrites] = f
-			}
-		}
-	}
-	for k, v := range plan.Cost {
-		params["cost_"+k] = v
-	}
-	for k, v := range plan.Sale {
-		params["sale_"+k] = v
-	}
-	for k, v := range plan.Official {
-		params["official_"+k] = v
-	}
-	for k, v := range plan.Marked {
-		params["marked_"+k] = v
-	}
-	context_label.SetPriceCost(ctx, plan.Cost)
-	context_label.SetPriceSale(ctx, plan.Sale)
-	context_label.SetPriceOfficial(ctx, plan.Official)
-	context_label.SetPriceMarked(ctx, plan.Marked)
-	context_label.SetPriceUnit(ctx, matchedRule.billingMode)
-	if matchedRule.costExpr != nil {
-		context_label.SetNumExprCost(ctx, matchedRule.costExpr.NumExpr(params))
-	}
-	if matchedRule.saleExpr != nil {
-		context_label.SetNumExprSale(ctx, matchedRule.saleExpr.NumExpr(params))
-	}
-
-	// 4. 执行公式计算
+	// 执行公式计算
 	return c.CalculateFromVariables(params, matchedRule)
 }
 

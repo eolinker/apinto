@@ -392,3 +392,81 @@ func TestCalculator_PromptCacheTokensAndWrites(t *testing.T) {
 	}
 }
 
+func TestCalculator_DiscountAndUnitPriceCostFloor(t *testing.T) {
+	variables := Variables{
+		"input_token": {
+			Source: "response_body",
+			Path:   "usage.prompt_tokens",
+			Type:   "integer",
+		},
+		"output_token": {
+			Source: "response_body",
+			Path:   "usage.completion_tokens",
+			Type:   "integer",
+		},
+	}
+
+	rules := []*Rule{
+		{
+			ID:             "token_rule",
+			Name:           "Token 计费规则",
+			CostExpression: "(input_token * #cost.input_token + output_token * #cost.output_token) / 1000000",
+			SaleExpression: "(input_token * #sale.input_token + output_token * #sale.output_token) / 1000000",
+		},
+	}
+
+	calc, err := NewCalculator("discount_test", "USD", variables, rules)
+	if err != nil {
+		t.Fatalf("NewCalculator failed: %v", err)
+	}
+
+	rawResp := []byte(`{
+		"usage": {
+			"prompt_tokens": 1000000,
+			"completion_tokens": 1000000
+		}
+	}`)
+	ctx := newMockContext(rawResp)
+	// 设置 6 折
+	context_label.SetDiscount(ctx, "0.6")
+
+	pricingData := &PricingData{
+		Strategy: map[string]*PricePlan{
+			"token_rule": {
+				Cost: map[string]float64{
+					"input_token":  1.0,
+					"output_token": 2.0,
+				},
+				Sale: map[string]float64{
+					"input_token":  2.0, // 2.0 * 0.6 = 1.2 > 1.0 (成本) => 1.2
+					"output_token": 3.0, // 3.0 * 0.6 = 1.8 < 2.0 (成本) => 触发单价保底 2.0
+				},
+			},
+		},
+	}
+
+	res, err := calc.Calculate(ctx, true, pricingData)
+	if err != nil {
+		t.Fatalf("calc.Calculate failed: %v", err)
+	}
+
+	expectedCost := 3.0 // (1M * 1.0 + 1M * 2.0) / 1M = 3.0
+	expectedSale := 3.2 // (1M * 1.2 + 1M * 2.0) / 1M = 3.2
+
+	if res.Cost != expectedCost {
+		t.Errorf("Cost got %f, want %f", res.Cost, expectedCost)
+	}
+	if res.Sale != expectedSale {
+		t.Errorf("Sale got %f, want %f", res.Sale, expectedSale)
+	}
+
+	if !context_label.GetCostFloorApplied(ctx) {
+		t.Errorf("expected cost_floor_applied to be true")
+	}
+
+	wantSaleNumExpr := "(1000000 * 1.2 + 1000000 * 2) / 1000000"
+	if got := context_label.GetNumExprSale(ctx); got != wantSaleNumExpr {
+		t.Errorf("sale_num_expr got %q, want %q", got, wantSaleNumExpr)
+	}
+}
+

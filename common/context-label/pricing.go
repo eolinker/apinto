@@ -365,11 +365,16 @@ func GetEnableExtraDiscount(ctx eocontext.EoContext) bool {
 }
 
 func SetEnableAgentRebate(ctx eocontext.EoContext, value bool) {
-	ctx.SetLabel(LabelEnableAgentRebate, strconv.FormatBool(value))
+	//ctx.SetLabel(LabelEnableAgentRebate, strconv.FormatBool(value))
+	ctx.WithValue(LabelEnableAgentRebate, value)
 }
 
 func GetEnableAgentRebate(ctx eocontext.EoContext) bool {
-	v, _ := strconv.ParseBool(ctx.GetLabel(LabelEnableAgentRebate))
+	val := ctx.Value(LabelEnableAgentRebate)
+	if val == nil {
+		return false
+	}
+	v, _ := val.(bool)
 	return v
 }
 
@@ -397,4 +402,3 @@ func SetDiscount(ctx eocontext.EoContext, value string) {
 func GetDiscount(ctx eocontext.EoContext) string {
 	return ctx.GetLabel(LabelDiscount)
 }
-

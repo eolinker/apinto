@@ -64,16 +64,9 @@ func resetBillingLabelsOnRecovery(ctx http_context.IHttpContext) {
 }
 
 func applyCostFloorAndRecord(ctx eocontext.EoContext, saleAmount, costAmount float64) float64 {
-	discount := 1.0
-	if dStr := context_label.GetDiscount(ctx); dStr != "" {
-		if d, pErr := strconv.ParseFloat(dStr, 64); pErr == nil && d > 0 {
-			discount = d
-		}
-	}
-	discountedSale := saleAmount * discount
-	actualDeduct := discountedSale
-	costFloorApplied := false
-	if discountedSale < costAmount {
+	actualDeduct := saleAmount
+	costFloorApplied := context_label.GetCostFloorApplied(ctx)
+	if actualDeduct < costAmount {
 		actualDeduct = costAmount
 		costFloorApplied = true
 	}
@@ -334,7 +327,6 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 		}
 	}
 	context_label.SetEnableAgentRebate(ctx, enableAgentRebate)
-	context_label.SetDiscount(ctx, discountStr)
 
 	// 分销开启时查询推荐人 (带 50ms 超时保护)
 	if enableAgentRebate && cache != nil {
@@ -351,6 +343,7 @@ func (e *executor) DoHttpFilter(ctx http_context.IHttpContext, next eocontext.IC
 	} else {
 		context_label.SetEnableExtraDiscount(ctx, false)
 	}
+	context_label.SetDiscount(ctx, discountStr)
 	// ==========================================
 	// 10. 组装资源定价价格 Key (优先使用固化的 PricingData，若无则从 Redis 动态读取)
 	// ==========================================
