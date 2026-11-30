@@ -219,6 +219,241 @@ func TestConvertSchemaToGeminiAnyOf(t *testing.T) {
 	}
 }
 
+func TestConvertSchemaToGeminiRefAndEnum(t *testing.T) {
+	// 测试 1: $defs 和 $ref 解引用展开
+	schemaWithRef := map[string]interface{}{
+		"$defs": map[string]interface{}{
+			"__schema0": map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"id": map[string]interface{}{
+						"$ref": "#/$defs/__schema1",
+					},
+					"mode": map[string]interface{}{
+						"type": "string",
+						"enum": []interface{}{"view", "edit"},
+					},
+				},
+				"required": []interface{}{"id", "mode"},
+			},
+			"__schema1": map[string]interface{}{
+				"type": "string",
+			},
+		},
+		"type": "object",
+		"properties": map[string]interface{}{
+			"action": map[string]interface{}{
+				"$ref": "#/$defs/__schema0",
+			},
+			// 测试 2: 布尔字段包含 enum: [true] 必须被清理，避免 Google API 报 TYPE_STRING 错误
+			"allowAsync": map[string]interface{}{
+				"type": "boolean",
+				"enum": []interface{}{true},
+			},
+			// 测试 3: 整型/数值字段包含 enum 也被清理
+			"count": map[string]interface{}{
+				"type": "integer",
+				"enum": []interface{}{1, 2, 3},
+			},
+			// 测试 4: 字符串字段包含非 string 元素被转换为 string
+			"code": map[string]interface{}{
+				"type": "string",
+				"enum": []interface{}{200, 404, "500"},
+			},
+		},
+	}
+
+	convertSchemaToGemini(schemaWithRef)
+
+	// 验证 $defs 被移除
+	if _, ok := schemaWithRef["$defs"]; ok {
+		t.Errorf("$defs should be removed from root")
+	}
+
+	props := schemaWithRef["properties"].(map[string]interface{})
+
+	// 验证 action 节点中的 $ref 被解引用展开
+	action := props["action"].(map[string]interface{})
+	if _, ok := action["$ref"]; ok {
+		t.Errorf("$ref should be removed after inlining")
+	}
+	if action["type"] != "OBJECT" {
+		t.Errorf("expected action.type to be OBJECT, got %v", action["type"])
+	}
+	actionProps := action["properties"].(map[string]interface{})
+	idProp := actionProps["id"].(map[string]interface{})
+	if _, ok := idProp["$ref"]; ok {
+		t.Errorf("nested $ref should be resolved")
+	}
+	if idProp["type"] != "STRING" {
+		t.Errorf("expected id.type to be STRING, got %v", idProp["type"])
+	}
+
+	// 验证 allowAsync 的 enum 已被清除，且 type 为 BOOLEAN
+	allowAsync := props["allowAsync"].(map[string]interface{})
+	if allowAsync["type"] != "BOOLEAN" {
+		t.Errorf("expected allowAsync.type to be BOOLEAN, got %v", allowAsync["type"])
+	}
+	if _, ok := allowAsync["enum"]; ok {
+		t.Errorf("allowAsync.enum should be removed for non-string types")
+	}
+
+	// 验证 count 的 enum 已被清除，且 type 为 INTEGER
+	count := props["count"].(map[string]interface{})
+	if count["type"] != "INTEGER" {
+		t.Errorf("expected count.type to be INTEGER, got %v", count["type"])
+	}
+	if _, ok := count["enum"]; ok {
+		t.Errorf("count.enum should be removed for non-string types")
+	}
+
+	// 验证 code 的 enum 元素全部转换为 string
+	code := props["code"].(map[string]interface{})
+	if code["type"] != "STRING" {
+		t.Errorf("expected code.type to be STRING, got %v", code["type"])
+	}
+	codeEnum, ok := code["enum"].([]interface{})
+	if !ok {
+		t.Fatalf("expected code.enum to be []interface{}")
+	}
+	expectedCodeEnum := []string{"200", "404", "500"}
+	for i, v := range codeEnum {
+		if v != expectedCodeEnum[i] {
+			t.Errorf("expected code.enum[%d] = %s, got %v", i, expectedCodeEnum[i], v)
+		}
+	}
+}
+
+func TestConvertSchemaWithRealLogData(t *testing.T) {
+	logFiles := []string{
+		"ea63c326-32f6-4fa7-8d53-515b87f98bdf.log",
+		"e429753c-71cf-4bea-8c93-2234aec0cc45.log",
+	}
+
+	for _, logPath := range logFiles {
+		t.Run(logPath, func(t *testing.T) {
+			data, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Skipf("log file not found, skipping: %v", err)
+			}
+
+			var logEntry struct {
+				RequestBody string `json:"request_body"`
+			}
+			if err := json.Unmarshal(data, &logEntry); err != nil {
+				t.Fatalf("unmarshal log entry error: %v", err)
+			}
+
+			var req struct {
+				Tools []struct {
+					Type     string `json:"type"`
+					Function struct {
+						Name        string                 `json:"name"`
+						Parameters  map[string]interface{} `json:"parameters"`
+						Description string                 `json:"description"`
+					} `json:"function"`
+				} `json:"tools"`
+			}
+			if err := json.Unmarshal([]byte(logEntry.RequestBody), &req); err != nil {
+				t.Fatalf("unmarshal request body error: %v", err)
+			}
+
+			if len(req.Tools) == 0 {
+				t.Fatalf("no tools found in request body")
+			}
+
+			for i, tool := range req.Tools {
+				if tool.Function.Parameters != nil {
+					convertSchemaToGemini(tool.Function.Parameters)
+
+					// 顶层 parameters schema 必须是 type OBJECT，且不能有 anyOf / oneOf
+					if tool.Function.Parameters["type"] != "OBJECT" {
+						t.Errorf("tool %d (%s) top-level type is %v, expected OBJECT", i, tool.Function.Name, tool.Function.Parameters["type"])
+					}
+					if _, hasAnyOf := tool.Function.Parameters["anyOf"]; hasAnyOf {
+						t.Errorf("tool %d (%s) top-level schema has anyOf, which Gemini forbids", i, tool.Function.Name)
+					}
+					if _, hasOneOf := tool.Function.Parameters["oneOf"]; hasOneOf {
+						t.Errorf("tool %d (%s) top-level schema has oneOf, which Gemini forbids", i, tool.Function.Name)
+					}
+					if _, hasProps := tool.Function.Parameters["properties"]; !hasProps {
+						t.Errorf("tool %d (%s) top-level schema missing properties", i, tool.Function.Name)
+					}
+
+					// 检查转换后序列化成 json 字符串，绝不能包含 "$ref"
+					bytes, err := json.Marshal(tool.Function.Parameters)
+					if err != nil {
+						t.Fatalf("marshal tool %d error: %v", i, err)
+					}
+					str := string(bytes)
+					if strings.Contains(str, `"$ref"`) {
+						t.Errorf("tool %d (%s) still contains $ref: %s", i, tool.Function.Name, str)
+					}
+					if strings.Contains(str, `"$defs"`) {
+						t.Errorf("tool %d (%s) still contains $defs: %s", i, tool.Function.Name, str)
+					}
+
+					// 遍历检查所有 enum，必须只能是 string
+					var checkEnums func(v interface{}, path string)
+					checkEnums = func(v interface{}, path string) {
+						switch val := v.(type) {
+						case map[string]interface{}:
+							if enumVal, ok := val["enum"]; ok {
+								arr, isArr := enumVal.([]interface{})
+								if !isArr {
+									t.Errorf("enum at %s is not array: %v", path, enumVal)
+								}
+								for idx, item := range arr {
+									if _, isStr := item.(string); !isStr {
+										t.Errorf("enum element at %s[%d] is not string: %v (type %T)", path, idx, item, item)
+									}
+								}
+							}
+							for k, sub := range val {
+								checkEnums(sub, path+"."+k)
+							}
+						case []interface{}:
+							for idx, sub := range val {
+								checkEnums(sub, fmt.Sprintf("%s[%d]", path, idx))
+							}
+						}
+					}
+					checkEnums(tool.Function.Parameters, fmt.Sprintf("tool[%d]", i))
+
+					// 检查 anyOf 节点不能有任何兄弟字段（Google Vertex/Gemini 强约束）
+					var checkAnyOfSiblings func(v interface{}, path string)
+					checkAnyOfSiblings = func(v interface{}, path string) {
+						switch val := v.(type) {
+						case map[string]interface{}:
+							if anyOfVal, ok := val["anyOf"]; ok {
+								if _, isArr := anyOfVal.([]interface{}); isArr {
+									if len(val) > 1 {
+										var sibs []string
+										for k := range val {
+											if k != "anyOf" {
+												sibs = append(sibs, k)
+											}
+										}
+										t.Errorf("tool %d (%s) at %s has siblings alongside anyOf: %v", i, tool.Function.Name, path, sibs)
+									}
+								}
+							}
+							for k, sub := range val {
+								checkAnyOfSiblings(sub, path+"."+k)
+							}
+						case []interface{}:
+							for idx, sub := range val {
+								checkAnyOfSiblings(sub, fmt.Sprintf("%s[%d]", path, idx))
+							}
+						}
+					}
+					checkAnyOfSiblings(tool.Function.Parameters, fmt.Sprintf("tool[%d]", i))
+				}
+			}
+		})
+	}
+}
+
 func TestExtractExtraContentSignatures(t *testing.T) {
 	body := []byte(`{
 		"messages": [
@@ -685,7 +920,7 @@ func TestRequestConvert(t *testing.T) {
 	}
 
 	// 验证路径设置
-	expectedPath := "/v1beta/models/gemini-1.5-pro:generateContent"
+	expectedPath := "/v1beta/publishers/google/models/gemini-1.5-pro:generateContent"
 	if mCtx.proxy.uri.path != expectedPath {
 		t.Errorf("expected path %s, got %s", expectedPath, mCtx.proxy.uri.path)
 	}
@@ -1107,17 +1342,16 @@ func TestConvertSchemaWithMultiTypeAndNull(t *testing.T) {
 		t.Errorf("expected multi.anyOf with 2 items, got %v", multiProp["anyOf"])
 	}
 
-	// 3. 验证 outputSchema 过滤 null 并设置 nullable: true
+	// 3. 验证 outputSchema 过滤 null 并解包单分支 anyOf，同时设置 nullable: true
 	outSchema := props["outputSchema"].(map[string]interface{})
 	if outSchema["nullable"] != true {
 		t.Errorf("expected outputSchema.nullable to be true, got %v", outSchema["nullable"])
 	}
-	anyOf := outSchema["anyOf"].([]interface{})
-	if len(anyOf) != 1 {
-		t.Errorf("expected outputSchema.anyOf to have 1 item after null removal, got %d", len(anyOf))
+	if _, hasAnyOf := outSchema["anyOf"]; hasAnyOf {
+		t.Errorf("expected outputSchema.anyOf to be unwrapped to avoid anyOf with siblings")
 	}
-	if anyOf[0].(map[string]interface{})["type"] != "OBJECT" {
-		t.Errorf("expected remaining anyOf item type to be OBJECT, got %v", anyOf[0].(map[string]interface{})["type"])
+	if outSchema["type"] != "OBJECT" {
+		t.Errorf("expected unwrapped outputSchema type to be OBJECT, got %v", outSchema["type"])
 	}
 
 	// 4. 验证 oneOf 转换为 anyOf
@@ -1259,6 +1493,70 @@ func TestStreamHandlerPacketFragmentation(t *testing.T) {
 	tailSig := lookupCachedThoughtSignature("tail_call", map[string]interface{}{"key": "val"})
 	if tailSig != "tail_sig_888" {
 		t.Errorf("expected cached tail thoughtSignature 'tail_sig_888', got '%s'", tailSig)
+	}
+}
+
+func TestStreamHandlerMultipleToolCallsIndex(t *testing.T) {
+	chat, _ := NewOpenAIChat("google", "api-key", "", ai_convert.ModelTypeOpenAIChat, 5*time.Second)
+	chatImpl := chat.(*OpenAIChat)
+
+	mCtx := &mockHttpContext{
+		requestId: "req-multi-tool-idx",
+		labels:    map[string]string{},
+	}
+	ai_convert.SetAIModel(mCtx, "gemini-2.5-flash")
+
+	// 模拟连续 3 个独立的 chunk，每个 chunk 各自携带一个 functionCall
+	chunk1 := []byte("data: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"pwsh\",\"args\":{\"command\":\"ls\"}}}]},\"finishReason\":\"\"}]}\n\n")
+	chunk2 := []byte("data: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"file_path\":\"a.txt\"}}}]},\"finishReason\":\"\"}]}\n\n")
+	chunk3 := []byte("data: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"file_path\":\"b.txt\"}}}]},\"finishReason\":\"\"}]}\n\n")
+
+	out1, err := chatImpl.streamHandler(mCtx, chunk1)
+	if err != nil {
+		t.Fatalf("chunk1 failed: %v", err)
+	}
+	var resp1 openai.ChatCompletionStreamResponse
+	clean1 := strings.TrimPrefix(strings.TrimSuffix(string(out1), "\n\n"), "data: ")
+	if err := json.Unmarshal([]byte(clean1), &resp1); err != nil {
+		t.Fatalf("unmarshal chunk1 failed: %v", err)
+	}
+	if len(resp1.Choices[0].Delta.ToolCalls) != 1 {
+		t.Fatalf("expected 1 tool call in chunk1, got %d", len(resp1.Choices[0].Delta.ToolCalls))
+	}
+	if resp1.Choices[0].Delta.ToolCalls[0].Index == nil || *resp1.Choices[0].Delta.ToolCalls[0].Index != 0 {
+		t.Errorf("expected tool_call[0].index to be 0, got %v", resp1.Choices[0].Delta.ToolCalls[0].Index)
+	}
+
+	out2, err := chatImpl.streamHandler(mCtx, chunk2)
+	if err != nil {
+		t.Fatalf("chunk2 failed: %v", err)
+	}
+	var resp2 openai.ChatCompletionStreamResponse
+	clean2 := strings.TrimPrefix(strings.TrimSuffix(string(out2), "\n\n"), "data: ")
+	if err := json.Unmarshal([]byte(clean2), &resp2); err != nil {
+		t.Fatalf("unmarshal chunk2 failed: %v", err)
+	}
+	if len(resp2.Choices[0].Delta.ToolCalls) != 1 {
+		t.Fatalf("expected 1 tool call in chunk2, got %d", len(resp2.Choices[0].Delta.ToolCalls))
+	}
+	if resp2.Choices[0].Delta.ToolCalls[0].Index == nil || *resp2.Choices[0].Delta.ToolCalls[0].Index != 1 {
+		t.Errorf("expected tool_call[1].index to be 1, got %v", resp2.Choices[0].Delta.ToolCalls[0].Index)
+	}
+
+	out3, err := chatImpl.streamHandler(mCtx, chunk3)
+	if err != nil {
+		t.Fatalf("chunk3 failed: %v", err)
+	}
+	var resp3 openai.ChatCompletionStreamResponse
+	clean3 := strings.TrimPrefix(strings.TrimSuffix(string(out3), "\n\n"), "data: ")
+	if err := json.Unmarshal([]byte(clean3), &resp3); err != nil {
+		t.Fatalf("unmarshal chunk3 failed: %v", err)
+	}
+	if len(resp3.Choices[0].Delta.ToolCalls) != 1 {
+		t.Fatalf("expected 1 tool call in chunk3, got %d", len(resp3.Choices[0].Delta.ToolCalls))
+	}
+	if resp3.Choices[0].Delta.ToolCalls[0].Index == nil || *resp3.Choices[0].Delta.ToolCalls[0].Index != 2 {
+		t.Errorf("expected tool_call[2].index to be 2, got %v", resp3.Choices[0].Delta.ToolCalls[0].Index)
 	}
 }
 
