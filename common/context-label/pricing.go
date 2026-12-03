@@ -356,11 +356,16 @@ func GetRecommender(ctx eocontext.EoContext) string {
 }
 
 func SetEnableExtraDiscount(ctx eocontext.EoContext, value bool) {
-	ctx.SetLabel(LabelEnableExtraDiscount, strconv.FormatBool(value))
+	ctx.WithValue(LabelEnableExtraDiscount, value)
+	//ctx.SetLabel(LabelEnableExtraDiscount, strconv.FormatBool(value))
 }
 
 func GetEnableExtraDiscount(ctx eocontext.EoContext) bool {
-	v, _ := strconv.ParseBool(ctx.GetLabel(LabelEnableExtraDiscount))
+	val := ctx.Value(LabelEnableExtraDiscount)
+	if val == nil {
+		return false
+	}
+	v, _ := val.(bool)
 	return v
 }
 
