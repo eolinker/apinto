@@ -203,7 +203,9 @@ func convertOpenAIToAnthropic(req *openai.ChatCompletionRequest) *anthropicReque
 		Model:  req.Model,
 		Stream: req.Stream,
 	}
-	if req.MaxTokens > 0 {
+	if req.MaxCompletionTokens > 0 {
+		out.MaxTokens = req.MaxCompletionTokens
+	} else if req.MaxTokens > 0 {
 		out.MaxTokens = req.MaxTokens
 	} else {
 		out.MaxTokens = defaultMaxTokens

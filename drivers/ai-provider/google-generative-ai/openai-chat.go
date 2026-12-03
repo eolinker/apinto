@@ -1664,8 +1664,12 @@ func (o *OpenAIChat) RequestConvert(ctx eocontext.EoContext, extender map[string
 		topp := chatRequest.Config.TopP
 		genConfig.TopP = &topp
 	}
-	if chatRequest.Config.MaxTokens > 0 {
-		genConfig.MaxOutputTokens = &chatRequest.Config.MaxTokens
+	maxTokens := chatRequest.Config.MaxTokens
+	if chatRequest.Config.MaxCompletionTokens > 0 {
+		maxTokens = chatRequest.Config.MaxCompletionTokens
+	}
+	if maxTokens > 0 {
+		genConfig.MaxOutputTokens = &maxTokens
 	}
 	if len(chatRequest.Config.Stop) > 0 {
 		genConfig.StopSequences = chatRequest.Config.Stop
