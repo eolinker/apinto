@@ -397,8 +397,12 @@ func (c *Calculator) generateParams(ctx eocontext.EoContext, vars map[string]int
 		plan = pricingData.Strategy[matchedRule.id]
 	}
 	if plan == nil {
-		return nil, fmt.Errorf("neither price plan for rule '%s' nor base pricing plan is configured in strategy", matchedRule.id)
+		plan = pricingData.Strategy["base"]
+		if plan == nil {
+			return nil, fmt.Errorf("neither price plan for rule '%s' nor base pricing plan is configured in strategy", matchedRule.id)
+		}
 	}
+
 	// 3. 构建公式运行所需的上下文变量 map (合并自定义提取变量与绑定的动态价格变量)
 	params := make(map[string]interface{}, len(vars)+len(plan.Cost)+len(plan.Sale)+len(plan.Official)+len(plan.Marked)+2)
 

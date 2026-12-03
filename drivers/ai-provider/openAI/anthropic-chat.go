@@ -190,14 +190,21 @@ func convertAnthropicToOpenAIRequest(req *AnthropicMessageRequest, appendParams 
 		Model:  req.Model,
 		Stream: req.Stream,
 	}
+	isReasoning := ai_convert.IsOpenAIReasoningModel(req.Model)
 	if req.MaxTokens > 0 {
-		out.MaxTokens = req.MaxTokens
+		if isReasoning {
+			out.MaxCompletionTokens = req.MaxTokens
+		} else {
+			out.MaxTokens = req.MaxTokens
+		}
 	}
-	if req.Temperature != nil {
-		out.Temperature = *req.Temperature
-	}
-	if req.TopP != nil {
-		out.TopP = *req.TopP
+	if !isReasoning {
+		if req.Temperature != nil {
+			out.Temperature = *req.Temperature
+		}
+		if req.TopP != nil {
+			out.TopP = *req.TopP
+		}
 	}
 	if len(req.StopSequences) > 0 {
 		out.Stop = req.StopSequences

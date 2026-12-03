@@ -142,6 +142,45 @@ func TestConvertAnthropicToOpenAIRequest(t *testing.T) {
 	}
 }
 
+func TestConvertAnthropicToOpenAIRequest_ReasoningModel(t *testing.T) {
+	testModels := []string{"o1-mini", "gpt-6.1-sol", "gpt-6-astra"}
+	for _, m := range testModels {
+		t.Run(m, func(t *testing.T) {
+			temp := float32(0.7)
+			topP := float32(0.9)
+			req := &AnthropicMessageRequest{
+				Model:       m,
+				MaxTokens:   2048,
+				Temperature: &temp,
+				TopP:        &topP,
+				Messages: []AnthropicMessage{
+					{
+						Role:    "user",
+						Content: "Hello reasoning model",
+					},
+				},
+			}
+
+			openaiReq := convertAnthropicToOpenAIRequest(req, nil)
+			if openaiReq == nil {
+				t.Fatalf("expected non-nil openaiReq")
+			}
+			if openaiReq.MaxTokens != 0 {
+				t.Errorf("model %s: expected max_tokens to be 0 for reasoning model, got %d", m, openaiReq.MaxTokens)
+			}
+			if openaiReq.MaxCompletionTokens != 2048 {
+				t.Errorf("model %s: expected max_completion_tokens to be 2048, got %d", m, openaiReq.MaxCompletionTokens)
+			}
+			if openaiReq.Temperature != 0 {
+				t.Errorf("model %s: expected temperature to be 0 for reasoning model, got %f", m, openaiReq.Temperature)
+			}
+			if openaiReq.TopP != 0 {
+				t.Errorf("model %s: expected top_p to be 0 for reasoning model, got %f", m, openaiReq.TopP)
+			}
+		})
+	}
+}
+
 func TestConvertOpenAIToAnthropicResponse(t *testing.T) {
 	openaiResp := &openai.ChatCompletionResponse{
 		ID:    "chatcmpl-test-id",

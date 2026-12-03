@@ -72,6 +72,24 @@ func (o *OpenAIChat) ModelType() ModelType {
 	return o.modelType
 }
 
+// IsOpenAIReasoningModel 判断模型是否属于 OpenAI 推理模型（如 o1, o3 系列，以及 gpt-6 系列如 gpt-6.1-sol 等）
+func IsOpenAIReasoningModel(model string) bool {
+	m := strings.ToLower(model)
+	if idx := strings.LastIndex(m, "/"); idx >= 0 {
+		m = m[idx+1:]
+	}
+	if strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4") {
+		return true
+	}
+	if strings.HasPrefix(m, "gpt-6") || strings.HasPrefix(m, "gpt-5") {
+		return true
+	}
+	if strings.Contains(m, "-sol") || strings.Contains(m, "-astra") || strings.Contains(m, "-terra") || strings.Contains(m, "-luna") {
+		return true
+	}
+	return false
+}
+
 func (o *OpenAIChat) RequestConvert(ctx eoscContext.EoContext, extender map[string]interface{}) error {
 	context_label.SetBillingMode(ctx, context_label.BillingModeImmediate)
 	httpContext, err := http_service.Assert(ctx)
@@ -90,6 +108,14 @@ func (o *OpenAIChat) RequestConvert(ctx eoscContext.EoContext, extender map[stri
 	}
 	if chatRequest.Config.Model == "" {
 		chatRequest.Config.Model = GetAIModel(ctx)
+	}
+	if IsOpenAIReasoningModel(chatRequest.Config.Model) {
+		if chatRequest.Config.MaxCompletionTokens == 0 && chatRequest.Config.MaxTokens > 0 {
+			chatRequest.Config.MaxCompletionTokens = chatRequest.Config.MaxTokens
+		}
+		chatRequest.Config.MaxTokens = 0
+		chatRequest.Config.Temperature = 0
+		chatRequest.Config.TopP = 0
 	}
 	if chatRequest.Config.Stream {
 		chatRequest.Config.StreamOptions = &openai.StreamOptions{
