@@ -226,10 +226,14 @@ func convertAnthropicToGeminiRequest(req *AnthropicMessageRequest) *GeminiReques
 	}
 
 	// 2. Messages -> Contents
-	for _, msg := range req.Messages {
+	var lastModelToolNames []string
+	toolResultOffset := 0
+	for msgIdx, msg := range req.Messages {
 		content := GeminiContent{}
 		if msg.Role == "assistant" {
 			content.Role = "model"
+			lastModelToolNames = nil
+			toolResultOffset = 0
 		} else {
 			content.Role = "user"
 		}
@@ -282,6 +286,7 @@ func convertAnthropicToGeminiRequest(req *AnthropicMessageRequest) *GeminiReques
 					if block.Input == nil {
 						block.Input = map[string]interface{}{}
 					}
+					lastModelToolNames = append(lastModelToolNames, strings.TrimSpace(block.Name))
 					ts := ""
 					if strings.Contains(block.ID, "_ts_") {
 						parts := strings.SplitN(block.ID, "_ts_", 2)
@@ -339,10 +344,10 @@ func convertAnthropicToGeminiRequest(req *AnthropicMessageRequest) *GeminiReques
 					}
 					responseObj = sanitized
 
-					funcName := block.Name
+					funcName := strings.TrimSpace(block.Name)
 					if funcName == "" && block.ToolUseID != "" {
-						// Look backward to find tool name by ToolUseID in assistant messages
-						for i := len(req.Messages) - 1; i >= 0; i-- {
+						// Look backward from current message to find tool name by ToolUseID in assistant messages
+						for i := msgIdx - 1; i >= 0; i-- {
 							prevMsg := req.Messages[i]
 							if prevMsg.Role == "assistant" {
 								if blocks, ok := prevMsg.Content.([]interface{}); ok {
@@ -350,8 +355,8 @@ func convertAnthropicToGeminiRequest(req *AnthropicMessageRequest) *GeminiReques
 										bb, _ := json.Marshal(b)
 										var prevBlock AnthropicContentBlock
 										if err := json.Unmarshal(bb, &prevBlock); err == nil {
-											if prevBlock.Type == "tool_use" && prevBlock.ID == block.ToolUseID {
-												funcName = prevBlock.Name
+											if prevBlock.Type == "tool_use" && prevBlock.ID == block.ToolUseID && strings.TrimSpace(prevBlock.Name) != "" {
+												funcName = strings.TrimSpace(prevBlock.Name)
 												break
 											}
 										}
@@ -363,20 +368,32 @@ func convertAnthropicToGeminiRequest(req *AnthropicMessageRequest) *GeminiReques
 							}
 						}
 					}
+					if funcName == "" && toolResultOffset < len(lastModelToolNames) {
+						funcName = lastModelToolNames[toolResultOffset]
+					}
 					if funcName == "" {
-						if block.ToolUseID != "" {
-							funcName = block.ToolUseID
+						if trimmedID := strings.TrimSpace(block.ToolUseID); trimmedID != "" {
+							funcName = trimmedID
 						} else {
 							funcName = "unknown_function"
 						}
 					}
+					toolResultOffset++
 
-					content.Parts = append(content.Parts, GeminiPart{
+					part := GeminiPart{
 						FunctionResponse: &GeminiFunctionResponse{
 							Name:     funcName,
 							Response: responseObj,
 						},
-					})
+					}
+					if n := len(geminiReq.Contents); n > 0 && len(content.Parts) == 0 &&
+						geminiReq.Contents[n-1].Role == "user" &&
+						len(geminiReq.Contents[n-1].Parts) > 0 &&
+						geminiReq.Contents[n-1].Parts[len(geminiReq.Contents[n-1].Parts)-1].FunctionResponse != nil {
+						geminiReq.Contents[n-1].Parts = append(geminiReq.Contents[n-1].Parts, part)
+						continue
+					}
+					content.Parts = append(content.Parts, part)
 				}
 			}
 		}

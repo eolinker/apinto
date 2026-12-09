@@ -88,6 +88,14 @@ func (c *Chat) RequestConvert(ctx eocontext.EoContext, extender map[string]inter
 		return err
 	}
 
+	if httpContext, err := http_service.Assert(ctx); err == nil {
+		if body, err := httpContext.Proxy().Body().RawBody(); err == nil && len(body) > 0 {
+			if newBody, changed := ai_convert.EnsureOpenAIToolMessageNames(body); changed {
+				httpContext.Proxy().Body().SetRaw("application/json", newBody)
+			}
+		}
+	}
+
 	return openAIConvert.RequestConvert(ctx, extender)
 }
 

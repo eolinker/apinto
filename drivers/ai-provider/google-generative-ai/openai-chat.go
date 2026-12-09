@@ -346,12 +346,12 @@ func NewOpenAIChat(provider string, apikey string, baseUrl string, modelType ai_
 	}
 	if strings.TrimSuffix(u.Path, "/") == "" {
 		c.path = "/v1beta" + orgPath
-	} else if strings.HasSuffix(u.Path, "/publishers/google") {
-		c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), "/models")
-	} else if strings.HasSuffix(u.Path, "/publishers") {
-		c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), "/google/models")
-	} else if strings.HasSuffix(u.Path, "/models") {
-		c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), "")
+		//} else if strings.HasSuffix(u.Path, "/publishers/google") {
+		//	c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), "/models")
+		//} else if strings.HasSuffix(u.Path, "/publishers") {
+		//	c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), "/google/models")
+		//} else if strings.HasSuffix(u.Path, "/models") {
+		//	c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), "")
 	} else {
 		c.path = fmt.Sprintf("%s%s", strings.TrimSuffix(u.Path, "/"), orgPath)
 	}
@@ -1505,10 +1505,20 @@ func (o *OpenAIChat) RequestConvert(ctx eocontext.EoContext, extender map[string
 
 		case "tool":
 			content.Role = "user"
+			rawContent := msg.Content
+			if rawContent == "" && len(msg.MultiContent) > 0 {
+				var sb strings.Builder
+				for _, p := range msg.MultiContent {
+					if p.Type == openai.ChatMessagePartTypeText && p.Text != "" {
+						sb.WriteString(p.Text)
+					}
+				}
+				rawContent = sb.String()
+			}
 			var responseObj map[string]interface{}
-			err := json.Unmarshal([]byte(msg.Content), &responseObj)
+			err := json.Unmarshal([]byte(rawContent), &responseObj)
 			if err != nil {
-				responseObj = map[string]interface{}{"result": msg.Content}
+				responseObj = map[string]interface{}{"result": rawContent}
 			}
 
 			// Sanitize $-prefixed keys (e.g. "$ref") from the response. Gemini
@@ -1525,19 +1535,19 @@ func (o *OpenAIChat) RequestConvert(ctx eocontext.EoContext, extender map[string
 			if len(sanitized) == 0 && len(responseObj) > 0 {
 				// All keys were $-prefixed; preserve the raw content as a string
 				// so the model still sees the data.
-				sanitized["result"] = msg.Content
+				sanitized["result"] = rawContent
 			}
 			responseObj = sanitized
 
-			funcName := msg.Name
+			funcName := strings.TrimSpace(msg.Name)
 			if funcName == "" && msg.ToolCallID != "" {
-				// Search backward to find the tool call name by ToolCallID
-				for i := len(chatRequest.Config.Messages) - 1; i >= 0; i-- {
+				// Search backward from the current message to find the tool call name by ToolCallID
+				for i := msgIdx - 1; i >= 0; i-- {
 					prevMsg := chatRequest.Config.Messages[i]
 					if prevMsg.Role == "assistant" {
 						for _, tc := range prevMsg.ToolCalls {
-							if tc.ID == msg.ToolCallID {
-								funcName = tc.Function.Name
+							if tc.ID == msg.ToolCallID && strings.TrimSpace(tc.Function.Name) != "" {
+								funcName = strings.TrimSpace(tc.Function.Name)
 								break
 							}
 						}
@@ -1548,10 +1558,32 @@ func (o *OpenAIChat) RequestConvert(ctx eocontext.EoContext, extender map[string
 				}
 			}
 
+			// Positional fallback against the nearest preceding assistant tool_calls
+			// when ToolCallID is missing or rewritten.
+			if funcName == "" {
+				toolOffset := 0
+				for i := msgIdx - 1; i >= 0; i-- {
+					prevMsg := chatRequest.Config.Messages[i]
+					if prevMsg.Role == "tool" {
+						toolOffset++
+						continue
+					}
+					if prevMsg.Role == "assistant" && len(prevMsg.ToolCalls) > 0 {
+						if toolOffset < len(prevMsg.ToolCalls) {
+							funcName = strings.TrimSpace(prevMsg.ToolCalls[toolOffset].Function.Name)
+						}
+						break
+					}
+					if prevMsg.Role == "user" {
+						break
+					}
+				}
+			}
+
 			// Fallback to avoid empty name rejection from Gemini API
 			if funcName == "" {
-				if msg.ToolCallID != "" {
-					funcName = msg.ToolCallID
+				if trimmedID := strings.TrimSpace(msg.ToolCallID); trimmedID != "" {
+					funcName = trimmedID
 				} else {
 					funcName = "unknown_function"
 				}

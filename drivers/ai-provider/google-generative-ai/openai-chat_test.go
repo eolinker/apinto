@@ -2042,3 +2042,57 @@ func TestConvertLogFile0379f134(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestConvert_ToolNamePositionalFallbackAndMultiContent(t *testing.T) {
+	chat, err := NewOpenAIChat("google", "api-key-xyz", "", ai_convert.ModelTypeOpenAIChat, 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewOpenAIChat failed: %v", err)
+	}
+
+	rawReq := `{
+		"model": "gemini-2.5-flash",
+		"messages": [
+			{"role": "user", "content": "run 3 tools"},
+			{"role": "assistant", "tool_calls": [
+				{"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+				{"id": "call_2", "type": "function", "function": {"name": "grep", "arguments": "{}"}},
+				{"id": "call_3", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+			]},
+			{"role": "tool", "name": "   ", "tool_call_id": "mismatched_1", "content": "ok1"},
+			{"role": "tool", "content": [{"type": "text", "text": "{\"status\":\"ok2\"}"}]},
+			{"role": "tool", "tool_call_id": "call_3", "content": "ok3"}
+		]
+	}`
+
+	mCtx := &mockHttpContext{
+		proxy: &mockRequest{
+			header: &mockHeader{},
+			body:   &mockBody{body: []byte(rawReq)},
+			uri:    &mockURI{},
+		},
+		requestId: "req-tool-fallback",
+	}
+	ai_convert.SetAIModel(mCtx, "gemini-2.5-flash")
+
+	if err := chat.RequestConvert(mCtx, map[string]interface{}{}); err != nil {
+		t.Fatalf("RequestConvert failed: %v", err)
+	}
+
+	var geminiReq GeminiRequest
+	if err := json.Unmarshal(mCtx.proxy.body.body, &geminiReq); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if len(geminiReq.Contents) != 3 || len(geminiReq.Contents[2].Parts) != 3 {
+		t.Fatalf("expected 3 contents and 3 merged functionResponse parts, got %+v", geminiReq.Contents)
+	}
+	parts := geminiReq.Contents[2].Parts
+	if parts[0].FunctionResponse == nil || parts[0].FunctionResponse.Name != "read" {
+		t.Errorf("expected part 0 name 'read', got %+v", parts[0].FunctionResponse)
+	}
+	if parts[1].FunctionResponse == nil || parts[1].FunctionResponse.Name != "grep" || parts[1].FunctionResponse.Response["status"] != "ok2" {
+		t.Errorf("expected part 1 name 'grep' with status 'ok2', got %+v", parts[1].FunctionResponse)
+	}
+	if parts[2].FunctionResponse == nil || parts[2].FunctionResponse.Name != "bash" {
+		t.Errorf("expected part 2 name 'bash', got %+v", parts[2].FunctionResponse)
+	}
+}

@@ -300,3 +300,108 @@ func calculateStreamOutputToken(body []byte, model string) (*TokenUsage, error) 
 	}
 	return &TokenUsage{0, getTokens(builder.String(), model), 0}, nil
 }
+
+// EnsureOpenAIToolMessageNames backfills missing or empty "name" fields on
+// role="tool" messages in an OpenAI Chat Completions JSON payload using the
+// matching assistant tool_calls entry (by tool_call_id, then positionally).
+// Unknown fields on the request and messages are preserved verbatim.
+func EnsureOpenAIToolMessageNames(body []byte) ([]byte, bool) {
+	if len(body) == 0 || !bytes.Contains(body, []byte(`"tool"`)) {
+		return body, false
+	}
+
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(body, &root); err != nil {
+		return body, false
+	}
+	rawMessages, ok := root["messages"]
+	if !ok || len(rawMessages) == 0 {
+		return body, false
+	}
+
+	var messages []map[string]json.RawMessage
+	if err := json.Unmarshal(rawMessages, &messages); err != nil {
+		return body, false
+	}
+
+	toolCallNamesByID := make(map[string]string)
+	var lastAssistantToolNames []string
+	toolRespOffset := 0
+	modified := false
+
+	for _, msg := range messages {
+		var role string
+		if rawRole, ok := msg["role"]; ok {
+			_ = json.Unmarshal(rawRole, &role)
+		}
+
+		switch role {
+		case "assistant":
+			toolRespOffset = 0
+			lastAssistantToolNames = nil
+			if rawToolCalls, ok := msg["tool_calls"]; ok && len(rawToolCalls) > 0 {
+				var toolCalls []struct {
+					ID       string `json:"id"`
+					Function struct {
+						Name string `json:"name"`
+					} `json:"function"`
+				}
+				if err := json.Unmarshal(rawToolCalls, &toolCalls); err == nil {
+					for _, tc := range toolCalls {
+						fnName := strings.TrimSpace(tc.Function.Name)
+						lastAssistantToolNames = append(lastAssistantToolNames, fnName)
+						if tc.ID != "" && fnName != "" {
+							toolCallNamesByID[tc.ID] = fnName
+						}
+					}
+				}
+			}
+		case "tool":
+			var name string
+			if rawName, ok := msg["name"]; ok {
+				_ = json.Unmarshal(rawName, &name)
+			}
+			if strings.TrimSpace(name) == "" {
+				var toolCallID string
+				if rawID, ok := msg["tool_call_id"]; ok {
+					_ = json.Unmarshal(rawID, &toolCallID)
+				}
+				resolved := ""
+				if toolCallID != "" {
+					resolved = toolCallNamesByID[toolCallID]
+				}
+				if resolved == "" && toolRespOffset < len(lastAssistantToolNames) {
+					resolved = lastAssistantToolNames[toolRespOffset]
+				}
+				if resolved == "" {
+					if trimmedID := strings.TrimSpace(toolCallID); trimmedID != "" {
+						resolved = trimmedID
+					} else {
+						resolved = "unknown_function"
+					}
+				}
+				if encoded, err := json.Marshal(resolved); err == nil {
+					msg["name"] = encoded
+					modified = true
+				}
+			}
+			toolRespOffset++
+		default:
+			toolRespOffset = 0
+		}
+	}
+
+	if !modified {
+		return body, false
+	}
+	encodedMessages, err := json.Marshal(messages)
+	if err != nil {
+		return body, false
+	}
+	root["messages"] = encodedMessages
+	newBody, err := json.Marshal(root)
+	if err != nil {
+		return body, false
+	}
+	return newBody, true
+}

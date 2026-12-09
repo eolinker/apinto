@@ -341,3 +341,49 @@ func TestAnthropicStreamHandlerPacketFragmentation(t *testing.T) {
 		t.Errorf("expected cached thoughtSignature 'anthropic_sig_test_777', got '%s'", cachedSig)
 	}
 }
+
+func TestConvertAnthropicToGeminiRequest_ParallelToolResultFallback(t *testing.T) {
+	req := &AnthropicMessageRequest{
+		Model:     "gemini-2.5-flash",
+		MaxTokens: 512,
+		Messages: []AnthropicMessage{
+			{Role: "user", Content: "check 3 tools"},
+			{
+				Role: "assistant",
+				Content: []interface{}{
+					map[string]interface{}{"type": "tool_use", "id": "toolu_1", "name": "read", "input": map[string]interface{}{}},
+					map[string]interface{}{"type": "tool_use", "id": "toolu_2", "name": "grep", "input": map[string]interface{}{}},
+					map[string]interface{}{"type": "tool_use", "id": "toolu_3", "name": "bash", "input": map[string]interface{}{}},
+				},
+			},
+			{
+				Role: "user",
+				Content: []interface{}{
+					map[string]interface{}{"type": "tool_result", "tool_use_id": "mismatched_1", "content": "r1"},
+					map[string]interface{}{"type": "tool_result", "content": "r2"},
+				},
+			},
+			{
+				Role: "user",
+				Content: []interface{}{
+					map[string]interface{}{"type": "tool_result", "tool_use_id": "toolu_3", "content": "r3"},
+				},
+			},
+		},
+	}
+
+	geminiReq := convertAnthropicToGeminiRequest(req)
+	if len(geminiReq.Contents) != 3 || len(geminiReq.Contents[2].Parts) != 3 {
+		t.Fatalf("expected 3 contents and 3 merged functionResponse parts, got %+v", geminiReq.Contents)
+	}
+	parts := geminiReq.Contents[2].Parts
+	if parts[0].FunctionResponse == nil || parts[0].FunctionResponse.Name != "read" {
+		t.Errorf("expected part 0 name 'read', got %+v", parts[0].FunctionResponse)
+	}
+	if parts[1].FunctionResponse == nil || parts[1].FunctionResponse.Name != "grep" {
+		t.Errorf("expected part 1 name 'grep', got %+v", parts[1].FunctionResponse)
+	}
+	if parts[2].FunctionResponse == nil || parts[2].FunctionResponse.Name != "bash" {
+		t.Errorf("expected part 2 name 'bash', got %+v", parts[2].FunctionResponse)
+	}
+}
