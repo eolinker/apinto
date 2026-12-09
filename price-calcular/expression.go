@@ -2,6 +2,7 @@ package price_calcular
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 
@@ -47,12 +48,49 @@ func (e *Expression) NumExpr(params map[string]interface{}) string {
 	})
 }
 
+func formatFloat64Clean(v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	}
+	if v == 0 {
+		return "0"
+	}
+	// 先按 14 位有效数字做十进制舍入，消除二进制浮点运算在第 15~17 位产生的尾数噪声，
+	// 再用 'f' 格式输出普通十进制数字（避免科学计数法）。
+	roundedStr := strconv.FormatFloat(v, 'g', 14, 64)
+	if clean, err := strconv.ParseFloat(roundedStr, 64); err == nil {
+		if clean == 0 {
+			return "0"
+		}
+		return strconv.FormatFloat(clean, 'f', -1, 64)
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+func formatFloat32Clean(v float32) string {
+	f64 := float64(v)
+	if math.IsNaN(f64) || math.IsInf(f64, 0) {
+		return strconv.FormatFloat(f64, 'f', -1, 32)
+	}
+	if v == 0 {
+		return "0"
+	}
+	roundedStr := strconv.FormatFloat(f64, 'g', 6, 32)
+	if clean, err := strconv.ParseFloat(roundedStr, 32); err == nil {
+		if clean == 0 {
+			return "0"
+		}
+		return strconv.FormatFloat(clean, 'f', -1, 32)
+	}
+	return strconv.FormatFloat(f64, 'f', -1, 32)
+}
+
 func formatParamValue(val interface{}) string {
 	switch v := val.(type) {
 	case float64:
-		return strconv.FormatFloat(v, 'f', -1, 64)
+		return formatFloat64Clean(v)
 	case float32:
-		return strconv.FormatFloat(float64(v), 'f', -1, 32)
+		return formatFloat32Clean(v)
 	case int:
 		return strconv.Itoa(v)
 	case int32:

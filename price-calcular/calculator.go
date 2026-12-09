@@ -3,6 +3,8 @@ package price_calcular
 import (
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -373,20 +375,37 @@ func (c *Calculator) CalculateFromChunk(ctx eocontext.EoContext, enableBalance b
 	return c.CalculateFromVariables(params, mr)
 }
 
-// ParseDiscount 解析折扣字符串。若为空或<=0默认 1.0；若 > 1 则按百分比除以 100；否则直接使用浮点数。
-func ParseDiscount(dStr string) float64 {
+// parseDiscountRat 使用十进制有理数解析折扣字符串，避免 float64 除法（如 d/100.0）引入二进制浮点误差。
+func parseDiscountRat(dStr string) *big.Rat {
 	dStr = strings.TrimSpace(dStr)
 	if dStr == "" {
-		return 1.0
+		return big.NewRat(1, 1)
 	}
 	d, err := strconv.ParseFloat(dStr, 64)
-	if err != nil || d <= 0 {
-		return 1.0
+	if err != nil || d <= 0 || math.IsNaN(d) || math.IsInf(d, 0) {
+		return big.NewRat(1, 1)
 	}
-	if d > 1.0 {
-		return d / 100.0
+	r, ok := new(big.Rat).SetString(dStr)
+	if !ok || r.Sign() <= 0 {
+		return big.NewRat(1, 1)
 	}
-	return d
+	if r.Cmp(big.NewRat(1, 1)) > 0 {
+		r.Quo(r, big.NewRat(100, 1))
+	}
+	return r
+}
+
+func float64ToDecimalRat(v float64) (*big.Rat, bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil, false
+	}
+	return new(big.Rat).SetString(strconv.FormatFloat(v, 'f', -1, 64))
+}
+
+// ParseDiscount 解析折扣字符串。若为空或<=0默认 1.0；若 > 1 则按百分比除以 100；否则直接使用浮点数。
+func ParseDiscount(dStr string) float64 {
+	f, _ := parseDiscountRat(dStr).Float64()
+	return f
 }
 
 // 生成计费参数
@@ -432,19 +451,40 @@ func (c *Calculator) generateParams(ctx eocontext.EoContext, vars map[string]int
 		params["cost_"+k] = v
 	}
 
-	discount := 1.0
+	discountRat := big.NewRat(1, 1)
 	if ctx != nil {
 		if dStr := context_label.GetDiscount(ctx); dStr != "" {
-			discount = ParseDiscount(dStr)
+			discountRat = parseDiscountRat(dStr)
 		}
 	}
+	hasDiscount := discountRat.Cmp(big.NewRat(1, 1)) != 0
 
 	costFloorApplied := false
 	actualSale := make(map[string]float64, len(plan.Sale))
 	for k, v := range plan.Sale {
-		actualUnit := v * discount
+		actualUnit := v
+		var actualRat *big.Rat
+		if hasDiscount {
+			if vRat, ok := float64ToDecimalRat(v); ok {
+				actualRat = new(big.Rat).Mul(vRat, discountRat)
+				actualUnit, _ = actualRat.Float64()
+			} else {
+				d, _ := discountRat.Float64()
+				actualUnit = v * d
+			}
+		}
 		if costUnit, ok := plan.Cost[k]; ok {
-			if actualUnit < costUnit {
+			belowCost := false
+			if actualRat != nil {
+				if costRat, ok := float64ToDecimalRat(costUnit); ok {
+					belowCost = actualRat.Cmp(costRat) < 0
+				} else {
+					belowCost = actualUnit < costUnit
+				}
+			} else {
+				belowCost = actualUnit < costUnit
+			}
+			if belowCost {
 				actualUnit = costUnit
 				costFloorApplied = true
 			}

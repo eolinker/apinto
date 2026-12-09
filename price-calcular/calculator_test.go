@@ -470,3 +470,105 @@ func TestCalculator_DiscountAndUnitPriceCostFloor(t *testing.T) {
 	}
 }
 
+func TestCalculator_DiscountFloatPrecision(t *testing.T) {
+	variables := Variables{
+		"duration": {
+			Source: "response_body",
+			Path:   "duration",
+			Type:   "integer",
+		},
+	}
+	rules := []*Rule{
+		{
+			ID:             "per_second_rule",
+			Name:           "按秒计费规则",
+			CostExpression: "duration * #cost.per_second",
+			SaleExpression: "duration * #sale.per_second",
+		},
+	}
+
+	calc, err := NewCalculator("discount_precision", "USD", variables, rules)
+	if err != nil {
+		t.Fatalf("NewCalculator failed: %v", err)
+	}
+
+	for _, discountStr := range []string{"0.8", "80"} {
+		ctx := newMockContext([]byte(`{"duration": 5}`))
+		context_label.SetDiscount(ctx, discountStr)
+
+		pricingData := &PricingData{
+			Strategy: map[string]*PricePlan{
+				"per_second_rule": {
+					Cost: map[string]float64{"per_second": 0.04},
+					Sale: map[string]float64{"per_second": 0.067},
+				},
+			},
+		}
+
+		res, err := calc.Calculate(ctx, true, pricingData)
+		if err != nil {
+			t.Fatalf("discount=%s calc.Calculate failed: %v", discountStr, err)
+		}
+
+		if res.Sale != 0.268 {
+			t.Errorf("discount=%s Sale got %v, want 0.268", discountStr, res.Sale)
+		}
+		if got := context_label.GetNumExprSale(ctx); got != "5 * 0.0536" {
+			t.Errorf("discount=%s sale_num_expr got %q, want %q", discountStr, got, "5 * 0.0536")
+		}
+		if saleMap, ok := context_label.GetPriceSale(ctx).(map[string]float64); !ok || saleMap["per_second"] != 0.0536 {
+			t.Errorf("discount=%s price_sale got %#v, want per_second=0.0536", discountStr, context_label.GetPriceSale(ctx))
+		}
+	}
+
+	// 验证单价保底精确比较：3.0 * 0.6 == 1.8，不应因浮点误差误触发成本保底
+	ctxExact := newMockContext([]byte(`{"duration": 1}`))
+	context_label.SetDiscount(ctxExact, "0.6")
+	res, err := calc.Calculate(ctxExact, true, &PricingData{
+		Strategy: map[string]*PricePlan{
+			"per_second_rule": {
+				Cost: map[string]float64{"per_second": 1.8},
+				Sale: map[string]float64{"per_second": 3.0},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("exact floor calc.Calculate failed: %v", err)
+	}
+	if context_label.GetCostFloorApplied(ctxExact) {
+		t.Errorf("expected cost_floor_applied to be false when 3.0 * 0.6 == 1.8")
+	}
+	if res.Sale != 1.8 {
+		t.Errorf("Sale got %v, want 1.8", res.Sale)
+	}
+	if got := context_label.GetNumExprSale(ctxExact); got != "1 * 1.8" {
+		t.Errorf("sale_num_expr got %q, want %q", got, "1 * 1.8")
+	}
+}
+
+func TestExpression_NumExprFloatPrecision(t *testing.T) {
+	expr, err := NewExpression("duration * #sale.per_second + offset")
+	if err != nil {
+		t.Fatalf("NewExpression failed: %v", err)
+	}
+
+	got := expr.NumExpr(map[string]interface{}{
+		"duration":        5,
+		"sale_per_second": 0.067 * 0.8, // 0.05360000000000001
+		"offset":          0.1 + 0.2,   // 0.30000000000000004
+	})
+	if got != "5 * 0.0536 + 0.3" {
+		t.Errorf("NumExpr got %q, want %q", got, "5 * 0.0536 + 0.3")
+	}
+
+	gotTiny := expr.NumExpr(map[string]interface{}{
+		"duration":        1000,
+		"sale_per_second": 1e-7,
+		"offset":          float32(0.067) * float32(0.8),
+	})
+	if gotTiny != "1000 * 0.0000001 + 0.0536" {
+		t.Errorf("NumExpr tiny got %q, want %q", gotTiny, "1000 * 0.0000001 + 0.0536")
+	}
+}
+
+

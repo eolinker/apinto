@@ -33,6 +33,7 @@ import (
 	_ "github.com/eolinker/apinto/drivers/ai-provider/siliconflow"
 	_ "github.com/eolinker/apinto/drivers/ai-provider/spark"
 	_ "github.com/eolinker/apinto/drivers/ai-provider/stepfun"
+	_ "github.com/eolinker/apinto/drivers/ai-provider/toapis"
 	_ "github.com/eolinker/apinto/drivers/ai-provider/tongyi"
 	_ "github.com/eolinker/apinto/drivers/ai-provider/upstage"
 	_ "github.com/eolinker/apinto/drivers/ai-provider/vertex_ai"
