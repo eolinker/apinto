@@ -89,6 +89,7 @@ func (c *Chat) RequestConvert(ctx eocontext.EoContext, extender map[string]inter
 
 	if c.apikey != "" {
 		httpContext.Proxy().Header().SetHeader("x-goog-api-key", c.apikey)
+		httpContext.Proxy().Header().DelHeader("Authorization")
 	}
 	if body, err := httpContext.Proxy().Body().RawBody(); err == nil && len(body) > 0 {
 		if newBody, changed := normalizeGeminiNativeFunctionResponses(body); changed {
