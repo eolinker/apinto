@@ -93,10 +93,7 @@ func (r *RequestReader) reset(req *fasthttp.Request, remoteAddr string) {
 		r.remoteAddr = remoteAddr[:idx]
 		r.remotePort = remoteAddr[idx+1:]
 	}
-	length := r.req.Header.ContentLength()
-	if length > 0 {
-		r.length = length
-	}
+	r.length = max(req.Header.ContentLength(), 0)
 	if realIp := r.req.Header.Peek("x-real-ip"); len(realIp) == 0 {
 		forwardedFor := r.req.Header.PeekBytes(xforwardedforKey)
 		if len(forwardedFor) > 0 {

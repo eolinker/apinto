@@ -89,6 +89,7 @@ func (r *Response) Finish() error {
 func (r *Response) reset(resp *fasthttp.Response) {
 	r.Response = resp
 	r.ResponseHeader.reset(&resp.Header)
+	r.length = 0
 	r.responseError = nil
 	r.proxyStatusCode = 0
 	if r.streamBody == nil {
