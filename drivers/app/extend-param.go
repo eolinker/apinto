@@ -53,17 +53,14 @@ func (a *additionalParam) Execute(ctx http_service.IHttpContext) error {
 			}
 			switch contentType {
 			case http_context.FormData, http_context.MultipartForm:
-				switch p.Conflict {
+				switch conflict {
 				case conflictConvert:
 					formParams[p.Key] = []string{p.Value}
 				case conflictOrigin, conflictError:
-					{
-						if _, ok := formParams[p.Key]; ok {
-							if p.Conflict == conflictError {
-								return fmt.Errorf(errorExist, p.Position, p.Key)
-							}
-						}
+					if _, ok := formParams[p.Key]; !ok {
 						formParams[p.Key] = []string{p.Value}
+					} else if conflict == conflictError {
+						return fmt.Errorf(errorExist, p.Position, p.Key)
 					}
 				}
 			case http_context.JSON:
@@ -83,17 +80,12 @@ func (a *additionalParam) Execute(ctx http_service.IHttpContext) error {
 							return fmt.Errorf("set additional json param error: %v", err)
 						}
 					case conflictOrigin, conflictError:
-						{
-							result := x.Get(bodyParams)
-							if len(result) < 1 {
-								err = x.Set(bodyParams, p.Value)
-								if err != nil {
-									return fmt.Errorf("set additional json param error: %v", err)
-								}
+						if len(x.Get(bodyParams)) == 0 {
+							if err := x.Set(bodyParams, p.Value); err != nil {
+								return fmt.Errorf("set additional json param error: %v", err)
 							}
-							if conflict == conflictError {
-								return fmt.Errorf(errorExist, p.Position, p.Key)
-							}
+						} else if conflict == conflictError {
+							return fmt.Errorf(errorExist, p.Position, p.Key)
 						}
 					}
 				}
