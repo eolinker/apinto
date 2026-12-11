@@ -222,7 +222,7 @@ func (ctx *HttpContext) SendTo(scheme string, node eoscContext.INode, timeout ti
 	//var client *fasthttp.HostClient
 	ctx.response.responseError = fasthttp_client.ProxyTimeout(scheme, rewriteHost, node, request, response, timeout)
 
-	agent := newRequestAgent(&ctx.proxyRequest, host, scheme, response.Header, beginTime, time.Now())
+	agent := newRequestAgent(&ctx.proxyRequest, host, scheme, &response.Header, beginTime, time.Now())
 
 	if ctx.response.responseError != nil {
 		agent.setStatusCode(504)
